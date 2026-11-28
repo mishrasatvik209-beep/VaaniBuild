@@ -1,0 +1,6 @@
+{
+  "name": "VaaniCAD — Voice-First 3D Architectural Studio",
+  "description": "An inclusive, voice-first 3D architectural and environmental design studio with a live conversational mentor for architecture and ITI students.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,778 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { DialogueTurn, MentorApiResponse, StudioSceneState, VoicePhase } from '../types/studio';
+import { LanguageConfig } from '../lib/i18n/indianLanguages';
+
+interface UseVoiceStudioOptions {
+  currentScene: StudioSceneState;
+  dialogue: DialogueTurn[];
+  continuousMode: boolean;
+  isMuted: boolean;
+  language: LanguageConfig;
+  onMentorTurn: (res: MentorApiResponse) => void;
+  onError: (msg: string) => void;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((e: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((e: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Could not encode audio recording.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function pickBestBrowserVoice(
+  speechLang: string,
+  spokenLanguageStyle?: string,
+): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) return null;
+
+  const styleLower = (spokenLanguageStyle || '').toLowerCase();
+  const preferredLocales: string[] = [];
+  if (styleLower.includes('benglish') || styleLower.includes('bengal')) {
+    preferredLocales.push('bn-in', 'en-in');
+  } else if (
+    styleLower.includes('hinglish') ||
+    styleLower.includes('bhojpuri') ||
+    styleLower.includes('awadhi') ||
+    styleLower.includes('maithili')
+  ) {
+    preferredLocales.push('hi-in', 'en-in');
+  } else if (styleLower.includes('tanglish') || styleLower.includes('tamil')) {
+    preferredLocales.push('ta-in', 'en-in');
+  } else if (styleLower.includes('marath')) {
+    preferredLocales.push('mr-in', 'en-in');
+  } else if (styleLower.includes('telugu')) {
+    preferredLocales.push('te-in', 'en-in');
+  } else if (styleLower.includes('kannada')) {
+    preferredLocales.push('kn-in', 'en-in');
+  } else if (styleLower.includes('malayalam')) {
+    preferredLocales.push('ml-in', 'en-in');
+  } else if (styleLower.includes('gujarat')) {
+    preferredLocales.push('gu-in', 'en-in');
+  } else if (styleLower.includes('punjab')) {
+    preferredLocales.push('pa-in', 'hi-in', 'en-in');
+  } else if (styleLower.includes('dakkhini') || styleLower.includes('urdu')) {
+    preferredLocales.push('ur-in', 'hi-in', 'en-in');
+  }
+
+  for (const loc of preferredLocales) {
+    const match = voices.find((v) => v.lang.toLowerCase() === loc);
+    if (match) return match;
+  }
+
+  const baseLang = speechLang.split('-')[0].toLowerCase();
+  const exactLangMatch = voices.find((v) => v.lang.toLowerCase() === speechLang.toLowerCase());
+  if (exactLangMatch) return exactLangMatch;
+
+  const baseLangMatch = voices.find((v) => v.lang.toLowerCase().startsWith(baseLang));
+  if (baseLangMatch) return baseLangMatch;
+
+  const preferredPatterns = [
+    /Google.*India|en-IN/i,
+    /Rishi|Veena|Neerja|Heera|Lekha|Swara|Madhur/i,
+    /Google\s+(UK|US).*English/i,
+    /Samantha|Daniel|Karen|Natural/i,
+  ];
+  for (const pat of preferredPatterns) {
+    const match = voices.find((v) => pat.test(v.name) || pat.test(v.lang));
+    if (match) return match;
+  }
+  return voices[0];
+}
+
+export function useVoiceStudio({
+  currentScene,
+  dialogue,
+  continuousMode,
+  isMuted,
+  language,
+  onMentorTurn,
+  onError,
+}: UseVoiceStudioOptions) {
+  const [phase, setPhase] = useState<VoicePhase>('idle');
+  const [liveCaption, setLiveCaption] = useState<string>('');
+  const [micLevel, setMicLevel] = useState<number>(0);
+  const [isWisprFocused, setIsWisprFocused] = useState<boolean>(false);
+
+  const hiddenTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const isComposingRef = useRef<boolean>(false);
+
+  const currentSceneRef = useRef(currentScene);
+  currentSceneRef.current = currentScene;
+
+  const dialogueRef = useRef(dialogue);
+  dialogueRef.current = dialogue;
+
+  const continuousRef = useRef(continuousMode);
+  continuousRef.current = continuousMode;
+
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
+
+  const languageRef = useRef(language);
+  languageRef.current = language;
+
+  const phaseRef = useRef<VoicePhase>('idle');
+  const setStudioPhase = useCallback((next: VoicePhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const meterRafRef = useRef<number>(0);
+  const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const recognizedTextRef = useRef<string>('');
+  const audioChunksRef = useRef<Blob[]>([]);
+  const speechDetectedRef = useRef<boolean>(false);
+  const activeAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const abortPlaybackRef = useRef<boolean>(false);
+  const startListeningRef = useRef<() => void>(() => {});
+
+  const focusDictationInput = useCallback((force = false) => {
+    const el = hiddenTextareaRef.current;
+    if (!el) return;
+    if (!force) {
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== el) {
+        if (active.tagName === 'BUTTON' || active.tagName === 'A' || active.tagName === 'INPUT') {
+          return;
+        }
+      }
+    }
+    try {
+      el.focus({ preventScroll: true });
+      setIsWisprFocused(document.activeElement === el);
+    } catch {
+      el.focus();
+      setIsWisprFocused(document.activeElement === el);
+    }
+  }, []);
+
+  const stopPlayback = useCallback(() => {
+    abortPlaybackRef.current = true;
+    if (activeAudioElRef.current) {
+      activeAudioElRef.current.pause();
+      activeAudioElRef.current.src = '';
+      activeAudioElRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    if (phaseRef.current === 'speaking') {
+      setStudioPhase('idle');
+    }
+  }, [setStudioPhase]);
+
+  const cleanupMicResources = useCallback(() => {
+    cancelAnimationFrame(meterRafRef.current);
+    setMicLevel(0);
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.onend = null;
+        speechRecRef.current.stop();
+      } catch {
+        // ignore stop errors
+      }
+      speechRecRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+  }, []);
+
+  const speakMentorReply = useCallback(
+    async (text: string, emotion?: string, spokenLanguageStyle?: string) => {
+      if (isMutedRef.current || !text.trim()) {
+        setStudioPhase('idle');
+        if (continuousRef.current && !isMutedRef.current) {
+          window.setTimeout(() => startListeningRef.current(), 350);
+        }
+        return;
+      }
+
+      abortPlaybackRef.current = false;
+      setStudioPhase('speaking');
+      setLiveCaption(text);
+
+      const handleFinished = () => {
+        if (abortPlaybackRef.current) return;
+        setStudioPhase('idle');
+        window.setTimeout(() => {
+          setLiveCaption((prev) => (prev === text ? '' : prev));
+        }, 2400);
+        if (continuousRef.current && !isMutedRef.current) {
+          window.setTimeout(() => {
+            if (!abortPlaybackRef.current && phaseRef.current === 'idle') {
+              startListeningRef.current();
+            }
+          }, 380);
+        }
+      };
+
+      try {
+        const res = await fetch('/api/studio/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            emotion,
+            languageName: languageRef.current.name,
+            spokenLanguageStyle: spokenLanguageStyle || languageRef.current.name,
+          }),
+        });
+        if (res.ok && !abortPlaybackRef.current) {
+          const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
+          if (data.audioBase64) {
+            const audioUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
+            const audio = new Audio(audioUrl);
+            activeAudioElRef.current = audio;
+            await new Promise<void>((resolve, reject) => {
+              audio.onended = () => resolve();
+              audio.onerror = () => reject(new Error('Audio element playback error'));
+              audio.play().catch(reject);
+            });
+            activeAudioElRef.current = null;
+            handleFinished();
+            return;
+          }
+        }
+      } catch {
+        // Fallback to browser SpeechSynthesis below
+      }
+
+      if (abortPlaybackRef.current) return;
+
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(text);
+          const bestVoice = pickBestBrowserVoice(
+            languageRef.current.speechLang,
+            spokenLanguageStyle,
+          );
+          utter.lang = bestVoice?.lang || languageRef.current.speechLang;
+          if (bestVoice) utter.voice = bestVoice;
+          utter.rate = 0.96;
+          utter.pitch = 1.02;
+          utter.onend = () => handleFinished();
+          utter.onerror = () => handleFinished();
+          window.speechSynthesis.speak(utter);
+          return;
+        } catch {
+          // ignore
+        }
+      }
+
+      handleFinished();
+    },
+    [setStudioPhase],
+  );
+
+  const submitToMentor = useCallback(
+    async (payload: { transcript?: string; audioBase64?: string; audioMimeType?: string }) => {
+      if (phaseRef.current === 'thinking') return;
+      stopPlayback();
+      setStudioPhase('thinking');
+      if (payload.transcript) {
+        setLiveCaption(payload.transcript);
+      } else {
+        setLiveCaption(languageRef.current.t.designing);
+      }
+
+      try {
+        const recentHistory = dialogueRef.current.slice(-8).map((turn) => ({
+          role: turn.role,
+          text: turn.text,
+        }));
+
+        const res = await fetch('/api/studio/turn', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...payload,
+            history: recentHistory,
+            currentScene: currentSceneRef.current,
+            language: {
+              code: languageRef.current.code,
+              name: languageRef.current.name,
+              nativeName: languageRef.current.nativeName,
+            },
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.error || 'Studio mentor request failed.');
+        }
+
+        const mentorRes = data as MentorApiResponse;
+        onMentorTurn(mentorRes);
+        await speakMentorReply(
+          mentorRes.spoken_reply,
+          mentorRes.emotion_detected,
+          mentorRes.spoken_language_style,
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to reach VaaniCAD mentor.';
+        onError(message);
+        setStudioPhase('idle');
+      }
+    },
+    [onError, onMentorTurn, setStudioPhase, speakMentorReply, stopPlayback],
+  );
+
+  const scheduleDictationSubmit = useCallback(
+    (value: string) => {
+      setLiveCaption(value);
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      const trimmed = value.trim();
+      if (!trimmed || isComposingRef.current) return;
+
+      debounceTimerRef.current = window.setTimeout(() => {
+        const finalStr = (hiddenTextareaRef.current?.value ?? value).trim();
+        if (hiddenTextareaRef.current) {
+          hiddenTextareaRef.current.value = '';
+        }
+        if (finalStr) {
+          void submitToMentor({ transcript: finalStr });
+        }
+      }, 1200);
+    },
+    [submitToMentor],
+  );
+
+  const handleDictationInput = useCallback(
+    (value: string) => {
+      scheduleDictationSubmit(value);
+    },
+    [scheduleDictationSubmit],
+  );
+
+  const handleDictationPaste = useCallback(
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const pasted = e.clipboardData?.getData('text');
+      if (pasted) {
+        window.setTimeout(() => {
+          const val = hiddenTextareaRef.current?.value ?? pasted;
+          scheduleDictationSubmit(val);
+        }, 0);
+      }
+    },
+    [scheduleDictationSubmit],
+  );
+
+  const handleDictationCompositionStart = useCallback(() => {
+    isComposingRef.current = true;
+  }, []);
+
+  const handleDictationCompositionEnd = useCallback(
+    (e: React.CompositionEvent<HTMLTextAreaElement>) => {
+      isComposingRef.current = false;
+      scheduleDictationSubmit(e.currentTarget.value);
+    },
+    [scheduleDictationSubmit],
+  );
+
+  const stopListeningAndSend = useCallback(() => {
+    if (phaseRef.current !== 'listening') return;
+
+    const mr = mediaRecorderRef.current;
+    if (mr && mr.state !== 'inactive') {
+      mr.stop();
+      return;
+    }
+
+    const transcriptFallback = recognizedTextRef.current.trim();
+    cleanupMicResources();
+    if (transcriptFallback) {
+      void submitToMentor({ transcript: transcriptFallback });
+    } else {
+      setStudioPhase('idle');
+      setLiveCaption('');
+    }
+  }, [cleanupMicResources, setStudioPhase, submitToMentor]);
+
+  const startListening = useCallback(async () => {
+    if (phaseRef.current === 'thinking') return;
+    if (phaseRef.current === 'speaking') {
+      stopPlayback();
+    }
+    if (phaseRef.current === 'listening') {
+      stopListeningAndSend();
+      return;
+    }
+
+    recognizedTextRef.current = '';
+    audioChunksRef.current = [];
+    speechDetectedRef.current = false;
+    setStudioPhase('listening');
+    setLiveCaption(languageRef.current.t.listeningPrompt);
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+
+    const startSpeechRecognition = (soloFallback: boolean) => {
+      if (!SpeechRecCtor) return false;
+      try {
+        const rec = new SpeechRecCtor();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = languageRef.current.speechLang;
+        rec.onresult = (event) => {
+          let combined = '';
+          for (let i = 0; i < event.results.length; i += 1) {
+            combined += event.results[i][0].transcript;
+          }
+          const clean = combined.trim();
+          if (clean) {
+            recognizedTextRef.current = clean;
+            setLiveCaption(clean);
+          }
+        };
+        rec.onerror = () => {
+          if (soloFallback && phaseRef.current === 'listening') {
+            cleanupMicResources();
+            setStudioPhase('idle');
+            setLiveCaption('');
+          }
+        };
+        rec.onend = () => {
+          if (soloFallback && phaseRef.current === 'listening') {
+            const text = recognizedTextRef.current.trim();
+            cleanupMicResources();
+            if (text) {
+              void submitToMentor({ transcript: text });
+            } else {
+              setStudioPhase('idle');
+              setLiveCaption('');
+            }
+          }
+        };
+        rec.start();
+        speechRecRef.current = rec;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    if (navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
+      try {
+        // Hardware WebRTC noise suppression, echo cancellation, and AGC for noisy rooms
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
+        if ((phaseRef.current as VoicePhase) !== 'listening') {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        mediaStreamRef.current = stream;
+
+        // Real-time Web Audio Speech-Band DSP Chain (cuts <95Hz fan/traffic rumble & >4.2kHz hiss)
+        let recordStream: MediaStream = stream;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+
+        let analyser: AnalyserNode | null = null;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          audioCtxRef.current = ctx;
+          const source = ctx.createMediaStreamSource(stream);
+
+          const highPass = ctx.createBiquadFilter();
+          highPass.type = 'highpass';
+          highPass.frequency.value = 95;
+          highPass.Q.value = 0.7;
+
+          const lowPass = ctx.createBiquadFilter();
+          lowPass.type = 'lowpass';
+          lowPass.frequency.value = 4200;
+          lowPass.Q.value = 0.7;
+
+          const compressor = ctx.createDynamicsCompressor();
+          compressor.threshold.value = -26;
+          compressor.knee.value = 24;
+          compressor.ratio.value = 4;
+          compressor.attack.value = 0.005;
+          compressor.release.value = 0.15;
+
+          analyser = ctx.createAnalyser();
+          analyser.fftSize = 512;
+
+          const dest = ctx.createMediaStreamDestination();
+
+          source.connect(highPass);
+          highPass.connect(lowPass);
+          lowPass.connect(compressor);
+          compressor.connect(analyser);
+          compressor.connect(dest);
+
+          recordStream = dest.stream;
+        }
+
+        const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : MediaRecorder.isTypeSupported('audio/mp4')
+              ? 'audio/mp4'
+              : '';
+
+        const recorder = preferredMime
+          ? new MediaRecorder(recordStream, { mimeType: preferredMime })
+          : new MediaRecorder(recordStream);
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            audioChunksRef.current.push(ev.data);
+          }
+        };
+
+        recorder.onstop = async () => {
+          const chunks = audioChunksRef.current;
+          const mime = recorder.mimeType || 'audio/webm';
+          const transcriptHint = recognizedTextRef.current.trim();
+          const heardForegroundSpeech = speechDetectedRef.current;
+          cleanupMicResources();
+
+          if (chunks.length === 0) {
+            if (transcriptHint) {
+              void submitToMentor({ transcript: transcriptHint });
+            } else {
+              setStudioPhase('idle');
+              setLiveCaption('');
+            }
+            return;
+          }
+
+          const audioBlob = new Blob(chunks, { type: mime });
+          // If noise-adaptive VAD detected zero speech AND browser STT heard nothing, do not spam API with room hum
+          if (!heardForegroundSpeech && !transcriptHint && audioBlob.size < 6000) {
+            setStudioPhase('idle');
+            setLiveCaption('');
+            return;
+          }
+
+          try {
+            const base64 = await blobToBase64(audioBlob);
+            // Send raw noise-filtered audio directly so Gemini hears regional dialects, Hinglish, Tanglish, etc.
+            // Only fall back to transcriptHint if audio encoding was empty
+            void submitToMentor({
+              audioBase64: base64,
+              audioMimeType: mime,
+            });
+          } catch {
+            if (transcriptHint) {
+              void submitToMentor({ transcript: transcriptHint });
+            } else {
+              setStudioPhase('idle');
+              onError('Could not read recorded audio.');
+            }
+          }
+        };
+
+        recorder.start(250);
+        mediaRecorderRef.current = recorder;
+
+        // Live preview captions only (does not override Gemini's multilingual audio decoding)
+        startSpeechRecognition(false);
+
+        if (analyser) {
+          const timeData = new Uint8Array(analyser.fftSize);
+          const freqData = new Uint8Array(analyser.frequencyBinCount);
+          const sampleRate = analyser.context.sampleRate || 48000;
+          const binHz = sampleRate / analyser.fftSize;
+          const vocalMinBin = Math.max(1, Math.floor(280 / binHz));
+          const vocalMaxBin = Math.min(freqData.length - 1, Math.ceil(3400 / binHz));
+
+          let noiseFloorRms = 0.014;
+          let speechFrames = 0;
+          let silenceStart = 0;
+          const listenStart = performance.now();
+
+          const sampleLoop = () => {
+            if (phaseRef.current !== 'listening') return;
+            analyser.getByteTimeDomainData(timeData);
+            analyser.getByteFrequencyData(freqData);
+
+            let sumSq = 0;
+            for (let i = 0; i < timeData.length; i += 1) {
+              const norm = (timeData[i] - 128) / 128;
+              sumSq += norm * norm;
+            }
+            const rms = Math.sqrt(sumSq / timeData.length);
+
+            // Measure vocal-band energy (280Hz - 3400Hz) to distinguish human voice from low-end hum
+            let vocalSum = 0;
+            for (let b = vocalMinBin; b <= vocalMaxBin; b += 1) {
+              vocalSum += freqData[b];
+            }
+            const vocalAvg = vocalSum / Math.max(1, vocalMaxBin - vocalMinBin + 1);
+
+            const now = performance.now();
+            // Calibrate ambient noise floor continuously during quiet moments
+            const dynamicThreshold = Math.max(0.022, noiseFloorRms * 2.35);
+            const isActiveSpeech = rms > dynamicThreshold && vocalAvg > 18;
+
+            if (!isActiveSpeech && now - listenStart < 1500) {
+              noiseFloorRms = noiseFloorRms * 0.9 + rms * 0.1;
+            } else if (!isActiveSpeech && !speechDetectedRef.current) {
+              noiseFloorRms = noiseFloorRms * 0.96 + rms * 0.04;
+            }
+
+            const level = Math.min(1, Math.max(0, (rms - noiseFloorRms * 0.8) * 6));
+            setMicLevel(level);
+
+            if (isActiveSpeech) {
+              speechFrames += 1;
+              if (speechFrames >= 5) {
+                speechDetectedRef.current = true;
+              }
+              silenceStart = 0;
+            } else if (speechDetectedRef.current) {
+              if (!silenceStart) {
+                silenceStart = now;
+              } else if (now - silenceStart > 1650 && continuousRef.current) {
+                stopListeningAndSend();
+                return;
+              }
+            }
+            meterRafRef.current = requestAnimationFrame(sampleLoop);
+          };
+          meterRafRef.current = requestAnimationFrame(sampleLoop);
+        }
+        return;
+      } catch {
+        // Fallback to SpeechRecognition
+      }
+    }
+
+    const startedFallback = startSpeechRecognition(true);
+    if (!startedFallback) {
+      cleanupMicResources();
+      setStudioPhase('idle');
+      setLiveCaption('');
+      onError(
+        'Microphone access unavailable. You can use Wispr Flow dictation or tap a studio suggestion below.',
+      );
+    }
+  }, [cleanupMicResources, onError, setStudioPhase, stopListeningAndSend, stopPlayback, submitToMentor]);
+
+  startListeningRef.current = () => {
+    void startListening();
+  };
+
+  useEffect(() => {
+    if (isMuted) {
+      stopPlayback();
+    }
+  }, [isMuted, stopPlayback]);
+
+  useEffect(() => {
+    focusDictationInput(true);
+    const onWindowFocus = () => focusDictationInput(false);
+    const onFocusChange = () => {
+      setIsWisprFocused(document.activeElement === hiddenTextareaRef.current);
+    };
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('focusin', onFocusChange);
+    document.addEventListener('focusout', onFocusChange);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('focusin', onFocusChange);
+      document.removeEventListener('focusout', onFocusChange);
+      if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
+      cleanupMicResources();
+      stopPlayback();
+    };
+  }, [cleanupMicResources, focusDictationInput, stopPlayback]);
+
+  return {
+    phase,
+    liveCaption,
+    micLevel,
+    isWisprFocused,
+    hiddenTextareaRef,
+    focusDictationInput,
+    armWisprFlow: () => focusDictationInput(true),
+    handleDictationInput,
+    handleDictationPaste,
+    handleDictationCompositionStart,
+    handleDictationCompositionEnd,
+    toggleVoiceOrb: () => {
+      if (phaseRef.current === 'listening') {
+        stopListeningAndSend();
+      } else if (phaseRef.current === 'speaking') {
+        stopPlayback();
+        void startListening();
+      } else if (phaseRef.current === 'idle') {
+        void startListening();
+      }
+    },
+    triggerPrompt: (promptText: string) => {
+      void submitToMentor({ transcript: promptText });
+    },
+    cancelAllVoice: () => {
+      cleanupMicResources();
+      stopPlayback();
+      setStudioPhase('idle');
+      setLiveCaption('');
+    },
+  };
+}
