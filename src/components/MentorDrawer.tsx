@@ -12,12 +12,18 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { DialogueTurn, StudioSceneState } from '../types/studio';
+import {
+  ArchitectureDemo,
+  DialogueTurn,
+  StudioEngineMode,
+  StudioSceneState,
+} from '../types/studio';
 import { LanguageConfig } from '../lib/i18n/indianLanguages';
 import { LENS_I18N } from '../lib/i18n/conversationalLens';
 import { analyzeEngineeringScene, inferMaterialClass } from '../lib/engineeringAnalysis';
+import { DemosPlaylist } from './DemosPlaylist';
 
-export type DrawerTab = 'mentor' | 'engineering';
+export type DrawerTab = 'mentor' | 'engineering' | 'demos';
 
 interface MentorDrawerProps {
   isOpen: boolean;
@@ -27,6 +33,7 @@ interface MentorDrawerProps {
   dialogue: DialogueTurn[];
   currentScene: StudioSceneState;
   language: LanguageConfig;
+  engineMode?: StudioEngineMode;
   selectedElementId: string | null;
   onSelectElementId: (id: string | null) => void;
   showDimensions: boolean;
@@ -37,6 +44,16 @@ interface MentorDrawerProps {
   onExportGLB: () => void;
   onExportOBJ: () => void;
   onRevertToSnapshot: (snapshot: StudioSceneState, turnId: string) => void;
+  onSelectClarificationOption?: (option: string) => void;
+  activeDemoId: string | null;
+  activeDemoStepIndex: number;
+  isDemoAutoPlaying: boolean;
+  demoAudioActor: 'idle' | 'speaker' | 'mentor';
+  isMuted: boolean;
+  onStartDemo: (demo: ArchitectureDemo) => void;
+  onRunDemoStep: (demo: ArchitectureDemo, stepIndex: number) => void;
+  onToggleDemoAutoPlay: (demo: ArchitectureDemo) => void;
+  onTryDemoVoiceCommand: (voiceCommand: string) => void;
 }
 
 export function MentorDrawer({
@@ -47,6 +64,7 @@ export function MentorDrawer({
   dialogue,
   currentScene,
   language,
+  engineMode = 'gemini',
   selectedElementId,
   onSelectElementId,
   showDimensions,
@@ -57,6 +75,16 @@ export function MentorDrawer({
   onExportGLB,
   onExportOBJ,
   onRevertToSnapshot,
+  onSelectClarificationOption,
+  activeDemoId,
+  activeDemoStepIndex,
+  isDemoAutoPlaying,
+  demoAudioActor,
+  isMuted,
+  onStartDemo,
+  onRunDemoStep,
+  onToggleDemoAutoPlay,
+  onTryDemoVoiceCommand,
 }: MentorDrawerProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const { t } = language;
@@ -81,6 +109,12 @@ export function MentorDrawer({
     .find((turn) => turn.role === 'mentor');
 
   const lensLabel = lensText.lensLabels[currentScene.designLens] || lensText.lensLabels.undecided;
+  const engineLabel =
+    engineMode === 'ollama'
+      ? 'Ollama Backup'
+      : engineMode === 'local'
+        ? 'Local CAD Backup'
+        : 'Gemini';
 
   return (
     <aside
@@ -96,7 +130,7 @@ export function MentorDrawer({
               {currentScene.title}
             </h2>
             <p className="text-xs text-slate-400 truncate">
-              {lensLabel} · {currentScene.elements.length} {t.elementsCountLabel} ·{' '}
+              {lensLabel} · {engineLabel} · {currentScene.elements.length} {t.elementsCountLabel} ·{' '}
               {currentScene.atmosphere.moodLabel}
             </p>
           </div>
@@ -110,11 +144,11 @@ export function MentorDrawer({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-white/5 border border-white/8">
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-white/5 border border-white/8">
           <button
             type="button"
             onClick={() => onSelectTab('mentor')}
-            className={`h-7 px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`h-7 px-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'mentor'
                 ? 'bg-amber-500 text-slate-950 font-semibold'
                 : 'text-slate-300 hover:text-white hover:bg-white/8'
@@ -125,19 +159,42 @@ export function MentorDrawer({
           <button
             type="button"
             onClick={() => onSelectTab('engineering')}
-            className={`h-7 px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`h-7 px-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'engineering'
                 ? 'bg-sky-400 text-slate-950 font-semibold'
                 : 'text-slate-300 hover:text-white hover:bg-white/8'
             }`}
           >
-            Engineering & CAD
+            CAD Audit
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectTab('demos')}
+            className={`h-7 px-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'demos'
+                ? 'bg-amber-400 text-slate-950 font-semibold'
+                : 'text-slate-300 hover:text-white hover:bg-white/8'
+            }`}
+          >
+            Demos (14)
           </button>
         </div>
       </div>
 
       {/* Scrollable Body */}
-      {activeTab === 'mentor' ? (
+      {activeTab === 'demos' ? (
+        <DemosPlaylist
+          activeDemoId={activeDemoId}
+          activeStepIndex={activeDemoStepIndex}
+          isAutoPlaying={isDemoAutoPlaying}
+          demoAudioActor={demoAudioActor}
+          isMuted={isMuted}
+          onStartDemo={onStartDemo}
+          onRunDemoStep={onRunDemoStep}
+          onToggleAutoPlay={onToggleDemoAutoPlay}
+          onTryVoiceCommand={onTryDemoVoiceCommand}
+        />
+      ) : activeTab === 'mentor' ? (
         <div ref={scrollRef} className="flex-1 overflow-y-auto vaani-scroll px-4 py-3.5 space-y-5">
           {/* 1. Why That Happened Architectural Insight */}
           <section className="space-y-1.5">
@@ -203,6 +260,46 @@ export function MentorDrawer({
                   </div>
 
                   <p>{turn.text}</p>
+
+                  {turn.role === 'mentor' && turn.pipelineTrace && (
+                    <div className="mt-2 pt-1.5 border-t border-white/8 space-y-0.5 text-[11px] text-slate-400">
+                      <div className="truncate">
+                        <span className="text-slate-300 font-medium">Understood:</span>{' '}
+                        {turn.pipelineTrace.understood_intent}
+                      </div>
+                      <div className="truncate">
+                        <span className="text-slate-300 font-medium">Interpreted:</span>{' '}
+                        {turn.pipelineTrace.interpreted_plan}
+                      </div>
+                      <div className="font-mono-tabular text-[10.5px] text-slate-400">
+                        {turn.pipelineTrace.stage_status === 'clarifying'
+                          ? 'Needs clarification'
+                          : turn.pipelineTrace.stage_status === 'executed'
+                            ? 'Executed'
+                            : 'Guidance'}{' '}
+                        · {Math.round(turn.pipelineTrace.confidence * 100)}% confidence
+                      </div>
+                    </div>
+                  )}
+
+                  {turn.role === 'mentor' &&
+                    turn.needsClarification &&
+                    turn.clarificationOptions &&
+                    turn.clarificationOptions.length > 0 &&
+                    onSelectClarificationOption && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {turn.clarificationOptions.map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => onSelectClarificationOption(opt)}
+                            className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-[11px] font-medium text-amber-100 transition-colors text-left"
+                          >
+                            {opt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                   {turn.role === 'mentor' && turn.sceneSnapshot && (
                     <button

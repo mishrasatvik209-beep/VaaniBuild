@@ -8,6 +8,7 @@ interface UseVoiceStudioOptions {
   continuousMode: boolean;
   isMuted: boolean;
   language: LanguageConfig;
+  selectedElementId?: string | null;
   onMentorTurn: (res: MentorApiResponse) => void;
   onError: (msg: string) => void;
 }
@@ -122,6 +123,7 @@ export function useVoiceStudio({
   continuousMode,
   isMuted,
   language,
+  selectedElementId,
   onMentorTurn,
   onError,
 }: UseVoiceStudioOptions) {
@@ -149,6 +151,9 @@ export function useVoiceStudio({
   const languageRef = useRef(language);
   languageRef.current = language;
 
+  const selectedElementIdRef = useRef<string | null>(selectedElementId ?? null);
+  selectedElementIdRef.current = selectedElementId ?? null;
+
   const phaseRef = useRef<VoicePhase>('idle');
   const setStudioPhase = useCallback((next: VoicePhase) => {
     phaseRef.current = next;
@@ -165,6 +170,9 @@ export function useVoiceStudio({
   const speechDetectedRef = useRef<boolean>(false);
   const activeAudioElRef = useRef<HTMLAudioElement | null>(null);
   const abortPlaybackRef = useRef<boolean>(false);
+  const playbackTokenRef = useRef<number>(0);
+  const playbackCancelResolveRef = useRef<(() => void) | null>(null);
+  const echoLockUntilRef = useRef<number>(0);
   const startListeningRef = useRef<() => void>(() => {});
 
   const focusDictationInput = useCallback((force = false) => {
@@ -189,6 +197,12 @@ export function useVoiceStudio({
 
   const stopPlayback = useCallback(() => {
     abortPlaybackRef.current = true;
+    playbackTokenRef.current += 1;
+    if (playbackCancelResolveRef.current) {
+      const resolvePending = playbackCancelResolveRef.current;
+      playbackCancelResolveRef.current = null;
+      resolvePending();
+    }
     if (activeAudioElRef.current) {
       activeAudioElRef.current.pause();
       activeAudioElRef.current.src = '';
@@ -236,21 +250,27 @@ export function useVoiceStudio({
       }
 
       abortPlaybackRef.current = false;
+      cleanupMicResources();
       setStudioPhase('speaking');
       setLiveCaption(text);
 
       const handleFinished = () => {
         if (abortPlaybackRef.current) return;
+        echoLockUntilRef.current = performance.now() + 280;
         setStudioPhase('idle');
         window.setTimeout(() => {
           setLiveCaption((prev) => (prev === text ? '' : prev));
         }, 2400);
         if (continuousRef.current && !isMutedRef.current) {
           window.setTimeout(() => {
-            if (!abortPlaybackRef.current && phaseRef.current === 'idle') {
+            if (
+              !abortPlaybackRef.current &&
+              phaseRef.current === 'idle' &&
+              performance.now() >= echoLockUntilRef.current - 15
+            ) {
               startListeningRef.current();
             }
-          }, 380);
+          }, 295);
         }
       };
 
@@ -266,8 +286,12 @@ export function useVoiceStudio({
           }),
         });
         if (res.ok && !abortPlaybackRef.current) {
-          const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
-          if (data.audioBase64) {
+          const data = (await res.json()) as {
+            audioBase64?: string;
+            mimeType?: string;
+            fallbackToBrowserSpeech?: boolean;
+          };
+          if (data.audioBase64 && !data.fallbackToBrowserSpeech) {
             const audioUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
             const audio = new Audio(audioUrl);
             activeAudioElRef.current = audio;
@@ -310,7 +334,137 @@ export function useVoiceStudio({
 
       handleFinished();
     },
-    [setStudioPhase],
+    [cleanupMicResources, setStudioPhase],
+  );
+
+  const speakUtterance = useCallback(
+    async (
+      text: string,
+      options?: {
+        role?: 'student' | 'mentor';
+        emotion?: string;
+        spokenLanguageStyle?: string;
+        captionPrefix?: string;
+      },
+    ): Promise<boolean> => {
+      const clean = text.trim();
+      if (isMutedRef.current || !clean) {
+        return true;
+      }
+
+      stopPlayback();
+      const token = ++playbackTokenRef.current;
+      abortPlaybackRef.current = false;
+      cleanupMicResources();
+      setStudioPhase('speaking');
+      const caption = options?.captionPrefix ? `${options.captionPrefix}: ${clean}` : clean;
+      setLiveCaption(caption);
+
+      const finish = (completed: boolean): boolean => {
+        playbackCancelResolveRef.current = null;
+        if (playbackTokenRef.current === token) {
+          echoLockUntilRef.current = performance.now() + 220;
+          setStudioPhase('idle');
+          window.setTimeout(() => {
+            setLiveCaption((prev) => (prev === caption ? '' : prev));
+          }, 1800);
+        }
+        return completed && !abortPlaybackRef.current && playbackTokenRef.current === token;
+      };
+
+      const role: 'student' | 'mentor' = options?.role === 'student' ? 'student' : 'mentor';
+
+      try {
+        const res = await fetch('/api/studio/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: clean,
+            role,
+            emotion: options?.emotion,
+            languageName: languageRef.current.name,
+            spokenLanguageStyle: options?.spokenLanguageStyle || languageRef.current.name,
+          }),
+        });
+        if (abortPlaybackRef.current || playbackTokenRef.current !== token) {
+          return finish(false);
+        }
+        if (res.ok) {
+          const data = (await res.json()) as {
+            audioBase64?: string;
+            mimeType?: string;
+            fallbackToBrowserSpeech?: boolean;
+          };
+          if (abortPlaybackRef.current || playbackTokenRef.current !== token) {
+            return finish(false);
+          }
+          if (data.audioBase64 && !data.fallbackToBrowserSpeech) {
+            const audioUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
+            const audio = new Audio(audioUrl);
+            activeAudioElRef.current = audio;
+            const completed = await new Promise<boolean>((resolve) => {
+              let settled = false;
+              const settle = (ok: boolean) => {
+                if (settled) return;
+                settled = true;
+                resolve(ok);
+              };
+              playbackCancelResolveRef.current = () => settle(false);
+              audio.onended = () => settle(true);
+              audio.onerror = () => settle(false);
+              audio.play().catch(() => settle(false));
+            });
+            activeAudioElRef.current = null;
+            if (completed) {
+              return finish(true);
+            }
+            if (abortPlaybackRef.current || playbackTokenRef.current !== token) {
+              return finish(false);
+            }
+          }
+        }
+      } catch {
+        // Fallback to browser SpeechSynthesis below
+      }
+
+      if (abortPlaybackRef.current || playbackTokenRef.current !== token) {
+        return finish(false);
+      }
+
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(clean);
+          const bestVoice = pickBestBrowserVoice(
+            languageRef.current.speechLang,
+            options?.spokenLanguageStyle,
+          );
+          utter.lang = bestVoice?.lang || languageRef.current.speechLang;
+          if (bestVoice) utter.voice = bestVoice;
+          utter.rate = role === 'student' ? 1.02 : 0.96;
+          utter.pitch = role === 'student' ? 0.9 : 1.06;
+
+          const completed = await new Promise<boolean>((resolve) => {
+            let settled = false;
+            const settle = (ok: boolean) => {
+              if (settled) return;
+              settled = true;
+              resolve(ok);
+            };
+            playbackCancelResolveRef.current = () => settle(false);
+            utter.onend = () => settle(true);
+            utter.onerror = () => settle(true);
+            window.speechSynthesis.speak(utter);
+          });
+          return finish(completed);
+        } catch {
+          // ignore
+        }
+      }
+
+      return finish(true);
+    },
+    [cleanupMicResources, setStudioPhase, stopPlayback],
   );
 
   const submitToMentor = useCallback(
@@ -321,7 +475,7 @@ export function useVoiceStudio({
       if (payload.transcript) {
         setLiveCaption(payload.transcript);
       } else {
-        setLiveCaption(languageRef.current.t.designing);
+        setLiveCaption('Understanding & interpreting...');
       }
 
       try {
@@ -337,6 +491,7 @@ export function useVoiceStudio({
             ...payload,
             history: recentHistory,
             currentScene: currentSceneRef.current,
+            selectedElementId: selectedElementIdRef.current,
             language: {
               code: languageRef.current.code,
               name: languageRef.current.name,
@@ -351,8 +506,9 @@ export function useVoiceStudio({
         }
 
         const mentorRes = data as MentorApiResponse;
+        // Apply 3D scene delta immediately in parallel with voice playback
         onMentorTurn(mentorRes);
-        await speakMentorReply(
+        void speakMentorReply(
           mentorRes.spoken_reply,
           mentorRes.emotion_detected,
           mentorRes.spoken_language_style,
@@ -439,9 +595,13 @@ export function useVoiceStudio({
     }
   }, [cleanupMicResources, setStudioPhase, submitToMentor]);
 
-  const startListening = useCallback(async () => {
+  const startListening = useCallback(async (userInitiated = false) => {
     if (phaseRef.current === 'thinking') return;
+    if (!userInitiated && performance.now() < echoLockUntilRef.current) {
+      return;
+    }
     if (phaseRef.current === 'speaking') {
+      if (!userInitiated) return;
       stopPlayback();
     }
     if (phaseRef.current === 'listening') {
@@ -469,14 +629,21 @@ export function useVoiceStudio({
         rec.interimResults = true;
         rec.lang = languageRef.current.speechLang;
         rec.onresult = (event) => {
-          let combined = '';
+          let finalPart = '';
+          let interimPart = '';
           for (let i = 0; i < event.results.length; i += 1) {
-            combined += event.results[i][0].transcript;
+            const piece = event.results[i][0]?.transcript?.trim() || '';
+            if (!piece) continue;
+            if (event.results[i].isFinal) {
+              finalPart = finalPart ? `${finalPart} ${piece}` : piece;
+            } else {
+              interimPart = interimPart ? `${interimPart} ${piece}` : piece;
+            }
           }
-          const clean = combined.trim();
-          if (clean) {
-            recognizedTextRef.current = clean;
-            setLiveCaption(clean);
+          const combined = [finalPart, interimPart].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+          if (combined) {
+            recognizedTextRef.current = combined;
+            setLiveCaption(combined);
           }
         };
         rec.onerror = () => {
@@ -611,11 +778,11 @@ export function useVoiceStudio({
 
           try {
             const base64 = await blobToBase64(audioBlob);
-            // Send raw noise-filtered audio directly so Gemini hears regional dialects, Hinglish, Tanglish, etc.
-            // Only fall back to transcriptHint if audio encoding was empty
+            // Send noise-filtered audio + live browser transcript hint (supports both Gemini multimodal & zero-key clone backup)
             void submitToMentor({
               audioBase64: base64,
               audioMimeType: mime,
+              transcript: transcriptHint || undefined,
             });
           } catch {
             if (transcriptHint) {
@@ -681,14 +848,14 @@ export function useVoiceStudio({
 
             if (isActiveSpeech) {
               speechFrames += 1;
-              if (speechFrames >= 5) {
+              if (speechFrames >= 4) {
                 speechDetectedRef.current = true;
               }
               silenceStart = 0;
             } else if (speechDetectedRef.current) {
               if (!silenceStart) {
                 silenceStart = now;
-              } else if (now - silenceStart > 1650 && continuousRef.current) {
+              } else if (now - silenceStart > 750 && continuousRef.current) {
                 stopListeningAndSend();
                 return;
               }
@@ -760,14 +927,18 @@ export function useVoiceStudio({
         stopListeningAndSend();
       } else if (phaseRef.current === 'speaking') {
         stopPlayback();
-        void startListening();
+        void startListening(true);
       } else if (phaseRef.current === 'idle') {
-        void startListening();
+        void startListening(true);
       }
     },
     triggerPrompt: (promptText: string) => {
       void submitToMentor({ transcript: promptText });
     },
+    narrateText: (text: string, emotion?: string, style?: string) => {
+      void speakMentorReply(text, emotion, style);
+    },
+    speakUtterance,
     cancelAllVoice: () => {
       cleanupMicResources();
       stopPlayback();

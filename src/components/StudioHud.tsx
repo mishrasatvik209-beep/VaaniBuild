@@ -45,6 +45,7 @@ interface StudioHudProps {
   onSelectLanguage: (code: LanguageCode) => void;
   isWisprFocused: boolean;
   onArmWisprFlow: () => void;
+  liveUndoAvailable?: boolean;
 }
 
 export function StudioHud({
@@ -72,6 +73,7 @@ export function StudioHud({
   onSelectLanguage,
   isWisprFocused,
   onArmWisprFlow,
+  liveUndoAvailable = false,
 }: StudioHudProps) {
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const langPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -292,16 +294,28 @@ export function StudioHud({
         {liveCaption && (
           <div
             aria-live="polite"
-            className="px-4 py-2 rounded-2xl bg-slate-950/90 border border-white/15 text-sm text-slate-100 shadow-2xl text-center max-w-xl leading-snug"
+            className="pointer-events-auto flex items-center gap-2.5 px-4 py-2 rounded-2xl bg-slate-950/90 border border-white/15 text-sm text-slate-100 shadow-2xl max-w-xl leading-snug"
           >
-            <span className="text-amber-300 font-medium mr-1.5">
-              {phase === 'speaking'
-                ? t.mentorLabel
-                : phase === 'thinking'
-                  ? t.studioLabel
-                  : t.hearingLabel}
-            </span>
-            <span>{liveCaption}</span>
+            <div className="text-center flex-1">
+              <span className="text-amber-300 font-medium mr-1.5">
+                {phase === 'speaking'
+                  ? t.mentorLabel
+                  : phase === 'thinking'
+                    ? t.studioLabel
+                    : t.hearingLabel}
+              </span>
+              <span>{liveCaption}</span>
+            </div>
+            {liveUndoAvailable && canUndo && (
+              <button
+                type="button"
+                onClick={onUndo}
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-amber-500/25 border border-white/15 hover:border-amber-400/50 text-xs font-medium text-amber-200 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
+              >
+                <Undo2 className="w-3 h-3" />
+                <span>{t.undo}</span>
+              </button>
+            )}
           </div>
         )}
 

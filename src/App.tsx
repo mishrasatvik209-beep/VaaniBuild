@@ -12,7 +12,15 @@ import {
   LanguageCode,
 } from './lib/i18n/indianLanguages';
 import { LENS_I18N } from './lib/i18n/conversationalLens';
-import { DialogueTurn, MentorApiResponse, StudioSceneState } from './types/studio';
+import { applySceneOps } from './lib/sceneDelta';
+import { ARCHITECTURE_DEMOS } from './lib/demoPlaylist';
+import {
+  ArchitectureDemo,
+  DialogueTurn,
+  MentorApiResponse,
+  StudioEngineMode,
+  StudioSceneState,
+} from './types/studio';
 
 function buildWelcomeTurn(langCode: LanguageCode): DialogueTurn {
   const lang = getLanguageByCode(langCode);
@@ -69,10 +77,54 @@ export default function App() {
   const [showDimensions, setShowDimensions] = useState(false);
   const [showWireframe, setShowWireframe] = useState(false);
   const cadApiRef = useRef<ViewportCadApi | null>(null);
+  const sceneStateRef = useRef(sceneState);
+  sceneStateRef.current = sceneState;
   const [showFollowUps, setShowFollowUps] = useState(true);
   const [shareCopied, setShareCopied] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [tappedElementLabel, setTappedElementLabel] = useState<string | null>(null);
+  const [engineMode, setEngineMode] = useState<StudioEngineMode>('gemini');
+  const [liveUndoVisible, setLiveUndoVisible] = useState(false);
+  const liveUndoTimerRef = useRef<number | null>(null);
+
+  const [activeDemoId, setActiveDemoId] = useState<string | null>(null);
+  const [activeDemoStepIndex, setActiveDemoStepIndex] = useState(0);
+  const [isDemoAutoPlaying, setIsDemoAutoPlaying] = useState(false);
+  const [demoAudioActor, setDemoAudioActor] = useState<'idle' | 'speaker' | 'mentor'>('idle');
+  const demoTimerRef = useRef<number | null>(null);
+  const demoPlaybackSeqRef = useRef<number>(0);
+  const isDemoAutoPlayingRef = useRef<boolean>(false);
+  const activeDemoIdRef = useRef<string | null>(null);
+  const activeDemoStepIndexRef = useRef<number>(0);
+  const isMutedRef = useRef<boolean>(isMuted);
+  isMutedRef.current = isMuted;
+  const languageNameRef = useRef<string>(language.name);
+  languageNameRef.current = language.name;
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/studio/capabilities')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { defaultEngine?: StudioEngineMode } | null) => {
+        if (active && data?.defaultEngine) {
+          setEngineMode(data.defaultEngine);
+        }
+      })
+      .catch(() => {
+        // Ignore transient network errors on initial capability check
+      });
+    return () => {
+      active = false;
+      demoPlaybackSeqRef.current += 1;
+      isDemoAutoPlayingRef.current = false;
+      if (liveUndoTimerRef.current) {
+        window.clearTimeout(liveUndoTimerRef.current);
+      }
+      if (demoTimerRef.current) {
+        window.clearTimeout(demoTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -104,7 +156,14 @@ export default function App() {
   const handleMentorTurn = useCallback((res: MentorApiResponse) => {
     setErrorBanner(null);
 
-    if (Array.isArray(res.follow_up_prompts) && res.follow_up_prompts.length > 0) {
+    if (res.engineMode) {
+      setEngineMode(res.engineMode);
+    }
+
+    if (res.needs_clarification && res.clarification_options && res.clarification_options.length > 0) {
+      setFollowUpPrompts(res.clarification_options);
+      setShowFollowUps(true);
+    } else if (Array.isArray(res.follow_up_prompts) && res.follow_up_prompts.length > 0) {
       setFollowUpPrompts(res.follow_up_prompts);
     }
 
@@ -118,18 +177,34 @@ export default function App() {
     }
 
     let nextSceneSnapshot: StudioSceneState | undefined;
-    if (res.mode === 'design_update' && res.sceneElements.length > 0) {
-      nextSceneSnapshot = {
-        title: res.scene_title,
-        summary: res.scene_summary,
-        designLens: res.design_lens,
-        atmosphere: res.atmosphere,
-        elements: res.sceneElements,
-      };
-      setSceneState((prev) => {
-        setUndoStack((stack) => [...stack.slice(-19), prev]);
-        return nextSceneSnapshot!;
-      });
+    if (res.mode === 'design_update' && !res.needs_clarification) {
+      const prevScene = sceneStateRef.current;
+      const applied =
+        res.sceneElements && res.sceneElements.length > 0
+          ? { elements: res.sceneElements, atmosphere: res.atmosphere }
+          : res.sceneOps && res.sceneOps.length > 0
+            ? applySceneOps(prevScene, res.sceneOps)
+            : null;
+
+      if (applied && applied.elements.length > 0) {
+        nextSceneSnapshot = {
+          title: res.scene_title,
+          summary: res.scene_summary,
+          designLens: res.design_lens,
+          atmosphere: applied.atmosphere,
+          elements: applied.elements,
+        };
+        setUndoStack((stack) => [...stack.slice(-19), prevScene]);
+        setSceneState(nextSceneSnapshot);
+
+        setLiveUndoVisible(true);
+        if (liveUndoTimerRef.current) {
+          window.clearTimeout(liveUndoTimerRef.current);
+        }
+        liveUndoTimerRef.current = window.setTimeout(() => {
+          setLiveUndoVisible(false);
+        }, 5000);
+      }
     } else if (res.design_lens) {
       setSceneState((prev) => ({
         ...prev,
@@ -155,6 +230,9 @@ export default function App() {
       designLens: res.design_lens,
       spokenLanguageStyle: res.spoken_language_style,
       sceneSnapshot: nextSceneSnapshot,
+      pipelineTrace: res.pipeline_trace,
+      needsClarification: res.needs_clarification,
+      clarificationOptions: res.clarification_options,
     };
 
     setDialogue((prev) => [...prev, studentTurn, mentorTurn]);
@@ -174,6 +252,7 @@ export default function App() {
     handleDictationCompositionEnd,
     toggleVoiceOrb,
     triggerPrompt,
+    speakUtterance,
     cancelAllVoice,
   } = useVoiceStudio({
     currentScene: sceneState,
@@ -181,6 +260,7 @@ export default function App() {
     continuousMode,
     isMuted,
     language,
+    selectedElementId,
     onMentorTurn: handleMentorTurn,
     onError: (msg) => setErrorBanner(msg),
   });
@@ -207,6 +287,11 @@ export default function App() {
   );
 
   const handleUndo = useCallback(() => {
+    if (liveUndoTimerRef.current) {
+      window.clearTimeout(liveUndoTimerRef.current);
+      liveUndoTimerRef.current = null;
+    }
+    setLiveUndoVisible(false);
     setUndoStack((stack) => {
       if (stack.length === 0) return stack;
       const previous = stack[stack.length - 1];
@@ -215,10 +300,271 @@ export default function App() {
     });
   }, []);
 
+  const inferStepDialect = (speakerLabel: string | undefined, fallbackName: string): string => {
+    const label = (speakerLabel || '').toLowerCase();
+    if (label.includes('hinglish')) return 'Hinglish';
+    if (label.includes('benglish')) return 'Benglish';
+    if (label.includes('tanglish')) return 'Tanglish';
+    return fallbackName;
+  };
+
+  const runDemoStep = useCallback(
+    async (demo: ArchitectureDemo, stepIndex: number) => {
+      const clampedIndex = Math.max(0, Math.min(stepIndex, demo.steps.length - 1));
+      const step = demo.steps[clampedIndex];
+      if (!step) return;
+
+      const seqId = ++demoPlaybackSeqRef.current;
+      if (demoTimerRef.current) {
+        window.clearTimeout(demoTimerRef.current);
+        demoTimerRef.current = null;
+      }
+      cancelAllVoice();
+
+      const prevDemoId = activeDemoIdRef.current;
+      const prevStepIndex = activeDemoStepIndexRef.current;
+      const isCrossQuestion = step.interactionKind === 'cross_question';
+
+      activeDemoIdRef.current = demo.id;
+      activeDemoStepIndexRef.current = clampedIndex;
+      setActiveDemoId(demo.id);
+      setActiveDemoStepIndex(clampedIndex);
+      setSelectedElementId(null);
+
+      // If jumping non-sequentially, establish the pre-step 3D scene before the speaker finishes
+      if (prevDemoId !== demo.id || clampedIndex !== prevStepIndex + 1) {
+        let baseScene: StudioSceneState = DEFAULT_SCENE;
+        for (let i = 0; i < clampedIndex; i += 1) {
+          const prevStep = demo.steps[i];
+          if (prevStep.ops.length > 0) {
+            const applied = applySceneOps(baseScene, prevStep.ops);
+            baseScene = {
+              title: prevStep.sceneTitle || baseScene.title || demo.title,
+              summary: prevStep.sceneSummary || baseScene.summary || demo.guidanceSummary,
+              designLens: prevStep.designLens || baseScene.designLens,
+              atmosphere: applied.atmosphere,
+              elements: applied.elements,
+            };
+          }
+        }
+        setSceneState(baseScene);
+        sceneStateRef.current = baseScene;
+      }
+
+      const studentNow = Date.now();
+      setDialogue((prev) => [
+        ...prev,
+        {
+          id: `demo-cmd-${studentNow}`,
+          role: 'student',
+          text: step.voiceCommand,
+          timestamp: studentNow,
+        },
+      ]);
+
+      const dialect = inferStepDialect(step.speakerLabel, languageNameRef.current);
+
+      // 1. Live Speaker Voice
+      setDemoAudioActor('speaker');
+      const speakerStart = performance.now();
+      const speakerDone = await speakUtterance(step.voiceCommand, {
+        role: 'student',
+        spokenLanguageStyle: dialect,
+        captionPrefix: step.speakerLabel || 'Speaker',
+      });
+      if (demoPlaybackSeqRef.current !== seqId || !speakerDone) {
+        if (demoPlaybackSeqRef.current === seqId) setDemoAudioActor('idle');
+        return;
+      }
+
+      if (isMutedRef.current || performance.now() - speakerStart < 260) {
+        await new Promise<void>((resolve) => {
+          demoTimerRef.current = window.setTimeout(resolve, 800);
+        });
+        if (demoPlaybackSeqRef.current !== seqId) {
+          setDemoAudioActor('idle');
+          return;
+        }
+      }
+
+      // 2. Execute 3D Design Change right as Speaker finishes (or hold steady if Cross-Question)
+      const beforeChangeScene = sceneStateRef.current;
+      let targetSnapshot: StudioSceneState = beforeChangeScene;
+      let didMutateScene = false;
+
+      if (!isCrossQuestion && step.ops.length > 0) {
+        const applied = applySceneOps(beforeChangeScene, step.ops);
+        targetSnapshot = {
+          title: step.sceneTitle || beforeChangeScene.title || demo.title,
+          summary: step.sceneSummary || beforeChangeScene.summary || demo.guidanceSummary,
+          designLens: step.designLens || beforeChangeScene.designLens,
+          atmosphere: applied.atmosphere,
+          elements: applied.elements,
+        };
+        didMutateScene = true;
+        setUndoStack((stack) => [...stack.slice(-19), beforeChangeScene]);
+        setSceneState(targetSnapshot);
+        sceneStateRef.current = targetSnapshot;
+      }
+
+      if (step.viewportAction === 'toggle_dimensions') {
+        setShowDimensions(true);
+      } else if (step.viewportAction === 'toggle_wireframe') {
+        setShowWireframe(true);
+      }
+
+      if (isCrossQuestion && step.clarificationOptions && step.clarificationOptions.length > 0) {
+        setFollowUpPrompts(step.clarificationOptions);
+        setShowFollowUps(true);
+      }
+
+      // 3. Append Mentor Turn & Speak Live Mentor Voice explaining the change or cross-question
+      const mentorNow = Date.now();
+      setDialogue((prev) => [
+        ...prev,
+        {
+          id: `demo-mentor-${mentorNow}`,
+          role: 'mentor',
+          text: step.mentorNarration,
+          timestamp: mentorNow,
+          architecturalInsight: step.architecturalInsight,
+          emotionDetected: isCrossQuestion ? 'curious' : 'encouraging',
+          atmosphereNote: targetSnapshot.atmosphere.moodLabel,
+          designLens: targetSnapshot.designLens,
+          sceneSnapshot: didMutateScene ? targetSnapshot : undefined,
+          pipelineTrace: step.pipelineTrace,
+          needsClarification: isCrossQuestion,
+          clarificationOptions: step.clarificationOptions,
+        },
+      ]);
+
+      setDemoAudioActor('mentor');
+      const mentorStart = performance.now();
+      const mentorDone = await speakUtterance(step.mentorNarration, {
+        role: 'mentor',
+        emotion: isCrossQuestion ? 'curious' : 'encouraging',
+        spokenLanguageStyle: dialect,
+        captionPrefix: 'VaaniCAD Mentor',
+      });
+      if (demoPlaybackSeqRef.current !== seqId || !mentorDone) {
+        if (demoPlaybackSeqRef.current === seqId) setDemoAudioActor('idle');
+        return;
+      }
+
+      setDemoAudioActor('idle');
+
+      // 4. Advance Auto-Play smoothly after both voices finish
+      if (isDemoAutoPlayingRef.current && demoPlaybackSeqRef.current === seqId) {
+        if (clampedIndex + 1 < demo.steps.length) {
+          const pauseMs =
+            isMutedRef.current || performance.now() - mentorStart < 260 ? 1800 : 650;
+          demoTimerRef.current = window.setTimeout(() => {
+            if (demoPlaybackSeqRef.current === seqId && isDemoAutoPlayingRef.current) {
+              void runDemoStep(demo, clampedIndex + 1);
+            }
+          }, pauseMs);
+        } else {
+          isDemoAutoPlayingRef.current = false;
+          setIsDemoAutoPlaying(false);
+        }
+      }
+    },
+    [cancelAllVoice, speakUtterance],
+  );
+
+  const handleStartDemo = useCallback(
+    (demo: ArchitectureDemo) => {
+      isDemoAutoPlayingRef.current = false;
+      setIsDemoAutoPlaying(false);
+      setErrorBanner(null);
+      setShowDimensions(false);
+      setShowWireframe(false);
+      void runDemoStep(demo, 0);
+    },
+    [runDemoStep],
+  );
+
+  const handleRunManualDemoStep = useCallback(
+    (demo: ArchitectureDemo, stepIndex: number) => {
+      isDemoAutoPlayingRef.current = false;
+      setIsDemoAutoPlaying(false);
+      void runDemoStep(demo, stepIndex);
+    },
+    [runDemoStep],
+  );
+
+  const handleToggleDemoAutoPlay = useCallback(
+    (demo: ArchitectureDemo) => {
+      if (isDemoAutoPlayingRef.current) {
+        isDemoAutoPlayingRef.current = false;
+        setIsDemoAutoPlaying(false);
+        demoPlaybackSeqRef.current += 1;
+        if (demoTimerRef.current) {
+          window.clearTimeout(demoTimerRef.current);
+          demoTimerRef.current = null;
+        }
+        cancelAllVoice();
+        setDemoAudioActor('idle');
+        return;
+      }
+
+      isDemoAutoPlayingRef.current = true;
+      setIsDemoAutoPlaying(true);
+
+      const startIndex =
+        activeDemoIdRef.current === demo.id &&
+        activeDemoStepIndexRef.current < demo.steps.length - 1
+          ? activeDemoStepIndexRef.current + 1
+          : 0;
+
+      if (startIndex === 0) {
+        setShowDimensions(false);
+        setShowWireframe(false);
+      }
+      void runDemoStep(demo, startIndex);
+    },
+    [cancelAllVoice, runDemoStep],
+  );
+
+  const handleTryDemoVoiceCommand = useCallback(
+    (voiceCommand: string) => {
+      demoPlaybackSeqRef.current += 1;
+      isDemoAutoPlayingRef.current = false;
+      setIsDemoAutoPlaying(false);
+      setDemoAudioActor('idle');
+      if (demoTimerRef.current) {
+        window.clearTimeout(demoTimerRef.current);
+        demoTimerRef.current = null;
+      }
+      setDrawerTab('mentor');
+      triggerPrompt(voiceCommand);
+    },
+    [triggerPrompt],
+  );
+
   const handleReset = useCallback(() => {
+    demoPlaybackSeqRef.current += 1;
+    isDemoAutoPlayingRef.current = false;
+    activeDemoIdRef.current = null;
+    activeDemoStepIndexRef.current = 0;
     cancelAllVoice();
+    if (liveUndoTimerRef.current) {
+      window.clearTimeout(liveUndoTimerRef.current);
+      liveUndoTimerRef.current = null;
+    }
+    if (demoTimerRef.current) {
+      window.clearTimeout(demoTimerRef.current);
+      demoTimerRef.current = null;
+    }
+    setIsDemoAutoPlaying(false);
+    setDemoAudioActor('idle');
+    setActiveDemoId(null);
+    setActiveDemoStepIndex(0);
+    setLiveUndoVisible(false);
     setUndoStack([]);
+    setSelectedElementId(null);
     setSceneState(DEFAULT_SCENE);
+    sceneStateRef.current = DEFAULT_SCENE;
     setDialogue([buildWelcomeTurn(languageCode)]);
     setFollowUpPrompts(getStarterFollowUps(languageCode));
     setErrorBanner(null);
@@ -318,6 +664,7 @@ export default function App() {
         onSelectLanguage={handleSelectLanguage}
         isWisprFocused={isWisprFocused}
         onArmWisprFlow={armWisprFlow}
+        liveUndoAvailable={liveUndoVisible && undoStack.length > 0}
       />
 
       {/* Draggable Floating Voice Orb */}
@@ -332,6 +679,7 @@ export default function App() {
         dialogue={dialogue}
         currentScene={sceneState}
         language={language}
+        engineMode={engineMode}
         selectedElementId={selectedElementId}
         onSelectElementId={setSelectedElementId}
         showDimensions={showDimensions}
@@ -352,6 +700,16 @@ export default function App() {
           }
         }}
         onRevertToSnapshot={handleRevertToSnapshot}
+        onSelectClarificationOption={(opt) => triggerPrompt(opt)}
+        activeDemoId={activeDemoId}
+        activeDemoStepIndex={activeDemoStepIndex}
+        isDemoAutoPlaying={isDemoAutoPlaying}
+        demoAudioActor={demoAudioActor}
+        isMuted={isMuted}
+        onStartDemo={handleStartDemo}
+        onRunDemoStep={handleRunManualDemoStep}
+        onToggleDemoAutoPlay={handleToggleDemoAutoPlay}
+        onTryDemoVoiceCommand={handleTryDemoVoiceCommand}
       />
     </main>
   );

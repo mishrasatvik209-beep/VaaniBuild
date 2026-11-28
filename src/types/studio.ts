@@ -77,6 +77,14 @@ export interface StudioSceneState {
   elements: SceneElement[];
 }
 
+export interface VoicePipelineTrace {
+  understood_intent: string;
+  interpreted_plan: string;
+  confidence: number;
+  stage_status: 'executed' | 'clarifying' | 'conversation';
+  uncertainty_reason?: string;
+}
+
 export interface DialogueTurn {
   id: string;
   role: 'student' | 'mentor';
@@ -88,10 +96,25 @@ export interface DialogueTurn {
   designLens?: DesignLens;
   spokenLanguageStyle?: string;
   sceneSnapshot?: StudioSceneState;
+  pipelineTrace?: VoicePipelineTrace;
+  needsClarification?: boolean;
+  clarificationOptions?: string[];
 }
+
+export type StudioEngineMode = 'gemini' | 'ollama' | 'local';
+
+export type SceneElementPatch = Partial<Omit<SceneElement, 'id'>>;
+
+export type SceneOp =
+  | { op: 'add'; element: SceneElement }
+  | { op: 'update'; targetId: string; patch: SceneElementPatch }
+  | { op: 'delete'; targetId: string }
+  | { op: 'set_atmosphere'; atmosphere: DynamicAtmosphere }
+  | { op: 'replace_all'; elements: SceneElement[]; atmosphere?: DynamicAtmosphere };
 
 export interface MentorApiResponse {
   mode: 'conversation' | 'design_update';
+  engineMode?: StudioEngineMode;
   design_lens: DesignLens;
   spoken_language_style?: string;
   viewport_action?: ViewportAction;
@@ -105,6 +128,47 @@ export interface MentorApiResponse {
   atmosphere: DynamicAtmosphere;
   follow_up_prompts: string[];
   sceneElements: SceneElement[];
+  sceneOps?: SceneOp[];
+  needs_clarification?: boolean;
+  clarification_options?: string[];
+  pipeline_trace?: VoicePipelineTrace;
+}
+
+export type DemoCategory =
+  | 'Courtyard & Vernacular'
+  | 'Structural Engineering'
+  | 'Modern Pavilions'
+  | 'Climate & Lighting';
+
+export type DemoInteractionKind =
+  | 'speak_and_build'
+  | 'cross_question'
+  | 'reply_and_execute';
+
+export interface DemoStep {
+  id: string;
+  title: string;
+  interactionKind: DemoInteractionKind;
+  speakerLabel?: string;
+  voiceCommand: string;
+  mentorNarration: string;
+  architecturalInsight: string;
+  pipelineTrace: VoicePipelineTrace;
+  clarificationOptions?: string[];
+  ops: SceneOp[];
+  sceneTitle?: string;
+  sceneSummary?: string;
+  designLens?: DesignLens;
+  viewportAction?: ViewportAction;
+}
+
+export interface ArchitectureDemo {
+  id: string;
+  number: string;
+  title: string;
+  category: DemoCategory;
+  guidanceSummary: string;
+  steps: DemoStep[];
 }
 
 export type VoicePhase = 'idle' | 'listening' | 'thinking' | 'speaking';
