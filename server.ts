@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
@@ -387,6 +388,10 @@ async function generateTurnWithFallback(ai: GoogleGenAI, contents: unknown) {
 async function createApp() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
+
+  app.get('/favicon.ico', (_req, res) => {
+    res.status(204).end();
+  });
 
   app.get('/api/studio/capabilities', async (_req, res) => {
     const geminiConfigured = isGeminiConfigured();
@@ -830,23 +835,32 @@ async function createApp() {
         }
       }
 
-      console.warn('[VaaniCAD /api/studio/tts all attempts failed]:', errors.join(' | '));
-      return res.status(502).json({ error: errors.join(' | ') || 'TTS generation failed.' });
+      console.warn('[VaaniCAD /api/studio/tts fallback]:', errors.join(' | '));
+      return res.json({
+        fallbackToBrowserSpeech: true,
+        dialectApplied: rawDialect,
+        speakerRole,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'TTS generation failed.';
-      console.error('[VaaniCAD /api/studio/tts error]:', message);
-      return res.status(502).json({ error: message });
+      console.warn('[VaaniCAD /api/studio/tts fallback error]:', message);
+      return res.json({
+        fallbackToBrowserSpeech: true,
+        dialectApplied: 'Indian English',
+      });
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.resolve(__dirname, 'dist');
+  const hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
+
+  if (process.env.NODE_ENV !== 'production' || !hasBuiltDist) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
