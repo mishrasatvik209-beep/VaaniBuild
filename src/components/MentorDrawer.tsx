@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Compass,
@@ -8,6 +8,7 @@ import {
   Layers,
   RotateCcw,
   Ruler,
+  Send,
   Sparkles,
   Sun,
   X,
@@ -54,6 +55,8 @@ interface MentorDrawerProps {
   onRunDemoStep: (demo: ArchitectureDemo, stepIndex: number) => void;
   onToggleDemoAutoPlay: (demo: ArchitectureDemo) => void;
   onTryDemoVoiceCommand: (voiceCommand: string) => void;
+  onSubmitCommand?: (text: string) => void;
+  isThinking?: boolean;
 }
 
 export function MentorDrawer({
@@ -85,8 +88,11 @@ export function MentorDrawer({
   onRunDemoStep,
   onToggleDemoAutoPlay,
   onTryDemoVoiceCommand,
+  onSubmitCommand,
+  isThinking = false,
 }: MentorDrawerProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [commandInput, setCommandInput] = useState('');
   const { t } = language;
   const lensText = LENS_I18N[language.code] || LENS_I18N.en;
 
@@ -543,13 +549,44 @@ export function MentorDrawer({
         </div>
       )}
 
-      {/* Quiet Read-Only Footer Cue */}
-      <div className="px-4 py-2.5 border-t border-white/10 bg-slate-900/70 flex items-center justify-between text-[11px] text-slate-400">
-        <span className="flex items-center gap-1.5">
-          <Sparkles className="w-3 h-3 text-amber-400" />
-          <span>{t.voiceFirstFooter}</span>
-        </span>
-      </div>
+      {/* Command Input (Mentor tab fallback) + Quiet Footer Cue */}
+      {activeTab === 'mentor' && onSubmitCommand ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const trimmed = commandInput.trim();
+            if (!trimmed || isThinking) return;
+            onSubmitCommand(trimmed);
+            setCommandInput('');
+          }}
+          className="px-3 py-2.5 border-t border-white/10 bg-slate-900/75 flex items-center gap-2"
+        >
+          <input
+            type="text"
+            value={commandInput}
+            onChange={(e) => setCommandInput(e.target.value)}
+            placeholder="Speak via orb or type command..."
+            disabled={isThinking}
+            aria-label="Type architectural or engineering voice command"
+            className="flex-1 min-w-0 h-8 px-3 rounded-lg bg-slate-950/90 border border-white/15 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
+          />
+          <button
+            type="submit"
+            disabled={isThinking || !commandInput.trim()}
+            aria-label="Send command"
+            className="h-8 px-2.5 rounded-lg inline-flex items-center justify-center bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 transition-colors shrink-0"
+          >
+            <Send className="w-3.5 h-3.5" />
+          </button>
+        </form>
+      ) : (
+        <div className="px-4 py-2.5 border-t border-white/10 bg-slate-900/70 flex items-center justify-between text-[11px] text-slate-400">
+          <span className="flex items-center gap-1.5">
+            <Sparkles className="w-3 h-3 text-amber-400" />
+            <span>{t.voiceFirstFooter}</span>
+          </span>
+        </div>
+      )}
     </aside>
   );
 }

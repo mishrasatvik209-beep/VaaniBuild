@@ -169,6 +169,8 @@ export function useVoiceStudio({
   const recognizedTextRef = useRef<string>('');
   const audioChunksRef = useRef<Blob[]>([]);
   const speechDetectedRef = useRef<boolean>(false);
+  const manualStopRef = useRef<boolean>(false);
+  const micFailureReasonRef = useRef<string | null>(null);
   const activeAudioElRef = useRef<HTMLAudioElement | null>(null);
   const abortPlaybackRef = useRef<boolean>(false);
   const playbackTokenRef = useRef<number>(0);
@@ -609,24 +611,32 @@ export function useVoiceStudio({
     [scheduleDictationSubmit],
   );
 
-  const stopListeningAndSend = useCallback(() => {
-    if (phaseRef.current !== 'listening') return;
+  const stopListeningAndSend = useCallback(
+    (isAutoVad = false) => {
+      if (phaseRef.current !== 'listening') return;
+      manualStopRef.current = !isAutoVad;
 
-    const mr = mediaRecorderRef.current;
-    if (mr && mr.state !== 'inactive') {
-      mr.stop();
-      return;
-    }
+      const mr = mediaRecorderRef.current;
+      if (mr && mr.state !== 'inactive') {
+        try {
+          mr.stop();
+          return;
+        } catch {
+          // fall through to transcript/cleanup
+        }
+      }
 
-    const transcriptFallback = recognizedTextRef.current.trim();
-    cleanupMicResources();
-    if (transcriptFallback) {
-      void submitToMentor({ transcript: transcriptFallback });
-    } else {
-      setStudioPhase('idle');
-      setLiveCaption('');
-    }
-  }, [cleanupMicResources, setStudioPhase, submitToMentor]);
+      const transcriptFallback = recognizedTextRef.current.trim();
+      cleanupMicResources();
+      if (transcriptFallback) {
+        void submitToMentor({ transcript: transcriptFallback });
+      } else {
+        setStudioPhase('idle');
+        setLiveCaption('');
+      }
+    },
+    [cleanupMicResources, setStudioPhase, submitToMentor],
+  );
 
   const startListening = useCallback(async (userInitiated = false) => {
     if (phaseRef.current === 'thinking') return;
@@ -638,13 +648,15 @@ export function useVoiceStudio({
       stopPlayback();
     }
     if (phaseRef.current === 'listening') {
-      stopListeningAndSend();
+      stopListeningAndSend(false);
       return;
     }
 
     recognizedTextRef.current = '';
     audioChunksRef.current = [];
     speechDetectedRef.current = false;
+    manualStopRef.current = false;
+    micFailureReasonRef.current = null;
     setStudioPhase('listening');
     setLiveCaption(languageRef.current.t.listeningPrompt);
 
@@ -679,11 +691,27 @@ export function useVoiceStudio({
             setLiveCaption(combined);
           }
         };
-        rec.onerror = () => {
+        rec.onerror = (ev) => {
           if (soloFallback && phaseRef.current === 'listening') {
             cleanupMicResources();
             setStudioPhase('idle');
             setLiveCaption('');
+            const code = ev?.error || '';
+            if (code === 'not-allowed' || code === 'service-not-allowed') {
+              onError(
+                'Microphone access is blocked. Allow microphone permission in your browser settings, or type a command in the Mentor drawer.',
+              );
+            } else if (code === 'audio-capture') {
+              onError(
+                micFailureReasonRef.current ||
+                  'No working microphone was detected. Check your mic device or type a command in the Mentor drawer.',
+              );
+            } else if (code !== 'no-speech' && code !== 'aborted') {
+              onError(
+                micFailureReasonRef.current ||
+                  `Speech capture stopped (${code}). You can also type commands in the Mentor drawer.`,
+              );
+            }
           }
         };
         rec.onend = () => {
@@ -723,60 +751,62 @@ export function useVoiceStudio({
         }
         mediaStreamRef.current = stream;
 
-        // Real-time Web Audio Speech-Band DSP Chain (cuts <95Hz fan/traffic rumble & >4.2kHz hiss)
-        let recordStream: MediaStream = stream;
+        // Web Audio Speech-Band DSP analyser ONLY for accurate VAD & live mic ring
+        // while keeping MediaRecorder directly on the hardware-denoised stream for max browser reliability
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
         let analyser: AnalyserNode | null = null;
         if (AudioCtx) {
-          const ctx = new AudioCtx();
-          audioCtxRef.current = ctx;
-          const source = ctx.createMediaStreamSource(stream);
+          try {
+            const ctx = new AudioCtx();
+            if (ctx.state === 'suspended') {
+              await ctx.resume().catch(() => {});
+            }
+            audioCtxRef.current = ctx;
+            const source = ctx.createMediaStreamSource(stream);
 
-          const highPass = ctx.createBiquadFilter();
-          highPass.type = 'highpass';
-          highPass.frequency.value = 95;
-          highPass.Q.value = 0.7;
+            const highPass = ctx.createBiquadFilter();
+            highPass.type = 'highpass';
+            highPass.frequency.value = 95;
+            highPass.Q.value = 0.7;
 
-          const lowPass = ctx.createBiquadFilter();
-          lowPass.type = 'lowpass';
-          lowPass.frequency.value = 4200;
-          lowPass.Q.value = 0.7;
+            const lowPass = ctx.createBiquadFilter();
+            lowPass.type = 'lowpass';
+            lowPass.frequency.value = 4200;
+            lowPass.Q.value = 0.7;
 
-          const compressor = ctx.createDynamicsCompressor();
-          compressor.threshold.value = -26;
-          compressor.knee.value = 24;
-          compressor.ratio.value = 4;
-          compressor.attack.value = 0.005;
-          compressor.release.value = 0.15;
+            analyser = ctx.createAnalyser();
+            analyser.fftSize = 512;
 
-          analyser = ctx.createAnalyser();
-          analyser.fftSize = 512;
-
-          const dest = ctx.createMediaStreamDestination();
-
-          source.connect(highPass);
-          highPass.connect(lowPass);
-          lowPass.connect(compressor);
-          compressor.connect(analyser);
-          compressor.connect(dest);
-
-          recordStream = dest.stream;
+            source.connect(highPass);
+            highPass.connect(lowPass);
+            lowPass.connect(analyser);
+          } catch {
+            analyser = null;
+          }
         }
 
-        const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-          ? 'audio/webm;codecs=opus'
-          : MediaRecorder.isTypeSupported('audio/webm')
-            ? 'audio/webm'
-            : MediaRecorder.isTypeSupported('audio/mp4')
-              ? 'audio/mp4'
-              : '';
+        const preferredMime =
+          typeof MediaRecorder.isTypeSupported === 'function'
+            ? MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+              ? 'audio/webm;codecs=opus'
+              : MediaRecorder.isTypeSupported('audio/webm')
+                ? 'audio/webm'
+                : MediaRecorder.isTypeSupported('audio/mp4')
+                  ? 'audio/mp4'
+                  : ''
+            : '';
 
-        const recorder = preferredMime
-          ? new MediaRecorder(recordStream, { mimeType: preferredMime })
-          : new MediaRecorder(recordStream);
+        let recorder: MediaRecorder;
+        try {
+          recorder = preferredMime
+            ? new MediaRecorder(stream, { mimeType: preferredMime })
+            : new MediaRecorder(stream);
+        } catch {
+          recorder = new MediaRecorder(stream);
+        }
 
         recorder.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) {
@@ -789,6 +819,7 @@ export function useVoiceStudio({
           const mime = recorder.mimeType || 'audio/webm';
           const transcriptHint = recognizedTextRef.current.trim();
           const heardForegroundSpeech = speechDetectedRef.current;
+          const wasManualStop = manualStopRef.current;
           cleanupMicResources();
 
           if (chunks.length === 0) {
@@ -802,8 +833,18 @@ export function useVoiceStudio({
           }
 
           const audioBlob = new Blob(chunks, { type: mime });
-          // If noise-adaptive VAD detected zero speech AND browser STT heard nothing, do not spam API with room hum
-          if (!heardForegroundSpeech && !transcriptHint && audioBlob.size < 6000) {
+          // Only skip if auto-VAD/empty AND tiny silence; manual tap-to-send always delivers unless virtually 0 bytes
+          if (
+            !wasManualStop &&
+            !heardForegroundSpeech &&
+            !transcriptHint &&
+            audioBlob.size < 4500
+          ) {
+            setStudioPhase('idle');
+            setLiveCaption('');
+            return;
+          }
+          if (wasManualStop && !transcriptHint && audioBlob.size < 600) {
             setStudioPhase('idle');
             setLiveCaption('');
             return;
@@ -838,18 +879,18 @@ export function useVoiceStudio({
           const freqData = new Uint8Array(analyser.frequencyBinCount);
           const sampleRate = analyser.context.sampleRate || 48000;
           const binHz = sampleRate / analyser.fftSize;
-          const vocalMinBin = Math.max(1, Math.floor(280 / binHz));
-          const vocalMaxBin = Math.min(freqData.length - 1, Math.ceil(3400 / binHz));
+          const vocalMinBin = Math.max(1, Math.floor(220 / binHz));
+          const vocalMaxBin = Math.min(freqData.length - 1, Math.ceil(3600 / binHz));
 
-          let noiseFloorRms = 0.014;
+          let noiseFloorRms = 0.008;
           let speechFrames = 0;
           let silenceStart = 0;
           const listenStart = performance.now();
 
           const sampleLoop = () => {
             if (phaseRef.current !== 'listening') return;
-            analyser.getByteTimeDomainData(timeData);
-            analyser.getByteFrequencyData(freqData);
+            analyser!.getByteTimeDomainData(timeData);
+            analyser!.getByteFrequencyData(freqData);
 
             let sumSq = 0;
             for (let i = 0; i < timeData.length; i += 1) {
@@ -858,7 +899,6 @@ export function useVoiceStudio({
             }
             const rms = Math.sqrt(sumSq / timeData.length);
 
-            // Measure vocal-band energy (280Hz - 3400Hz) to distinguish human voice from low-end hum
             let vocalSum = 0;
             for (let b = vocalMinBin; b <= vocalMaxBin; b += 1) {
               vocalSum += freqData[b];
@@ -866,30 +906,29 @@ export function useVoiceStudio({
             const vocalAvg = vocalSum / Math.max(1, vocalMaxBin - vocalMinBin + 1);
 
             const now = performance.now();
-            // Calibrate ambient noise floor continuously during quiet moments
-            const dynamicThreshold = Math.max(0.022, noiseFloorRms * 2.35);
-            const isActiveSpeech = rms > dynamicThreshold && vocalAvg > 18;
+            const dynamicThreshold = Math.max(0.012, noiseFloorRms * 1.9);
+            const isActiveSpeech = rms > dynamicThreshold && vocalAvg > 10;
 
-            if (!isActiveSpeech && now - listenStart < 1500) {
+            if (!isActiveSpeech && now - listenStart < 1200) {
               noiseFloorRms = noiseFloorRms * 0.9 + rms * 0.1;
             } else if (!isActiveSpeech && !speechDetectedRef.current) {
               noiseFloorRms = noiseFloorRms * 0.96 + rms * 0.04;
             }
 
-            const level = Math.min(1, Math.max(0, (rms - noiseFloorRms * 0.8) * 6));
+            const level = Math.min(1, Math.max(0, (rms - noiseFloorRms * 0.6) * 8));
             setMicLevel(level);
 
             if (isActiveSpeech) {
               speechFrames += 1;
-              if (speechFrames >= 4) {
+              if (speechFrames >= 2) {
                 speechDetectedRef.current = true;
               }
               silenceStart = 0;
             } else if (speechDetectedRef.current) {
               if (!silenceStart) {
                 silenceStart = now;
-              } else if (now - silenceStart > 750 && continuousRef.current) {
-                stopListeningAndSend();
+              } else if (now - silenceStart > 850 && continuousRef.current) {
+                stopListeningAndSend(true);
                 return;
               }
             }
@@ -898,9 +937,28 @@ export function useVoiceStudio({
           meterRafRef.current = requestAnimationFrame(sampleLoop);
         }
         return;
-      } catch {
-        // Fallback to SpeechRecognition
+      } catch (err) {
+        const errName = err instanceof Error ? err.name : '';
+        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+          micFailureReasonRef.current =
+            'Microphone access is blocked. Allow microphone permission in your browser/tab bar, or type your command in the Mentor drawer.';
+        } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+          micFailureReasonRef.current =
+            'No microphone was found on this device. Connect a mic or type your command in the Mentor drawer.';
+        } else if (errName === 'NotReadableError') {
+          micFailureReasonRef.current =
+            'Your microphone is currently busy in another app or browser tab.';
+        } else if (!window.isSecureContext) {
+          micFailureReasonRef.current =
+            'Microphone capture requires HTTPS or http://localhost:3000.';
+        } else {
+          micFailureReasonRef.current =
+            'Could not access the microphone. Check browser mic permissions or type a command in the Mentor drawer.';
+        }
       }
+    } else if (!window.isSecureContext) {
+      micFailureReasonRef.current =
+        'Microphone capture requires HTTPS or http://localhost:3000.';
     }
 
     const startedFallback = startSpeechRecognition(true);
@@ -909,7 +967,8 @@ export function useVoiceStudio({
       setStudioPhase('idle');
       setLiveCaption('');
       onError(
-        'Microphone access unavailable. You can use Wispr Flow dictation or tap a studio suggestion below.',
+        micFailureReasonRef.current ||
+          'Microphone access unavailable. Allow mic permission in your browser or type a command in the Mentor drawer.',
       );
     }
   }, [cleanupMicResources, onError, setStudioPhase, stopListeningAndSend, stopPlayback, submitToMentor]);

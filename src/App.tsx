@@ -719,6 +719,8 @@ export default function App() {
         onRunDemoStep={handleRunManualDemoStep}
         onToggleDemoAutoPlay={handleToggleDemoAutoPlay}
         onTryDemoVoiceCommand={handleTryDemoVoiceCommand}
+        onSubmitCommand={(cmd) => triggerPrompt(cmd)}
+        isThinking={phase === 'thinking'}
       />
     </main>
   );

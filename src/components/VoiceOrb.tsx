@@ -63,7 +63,7 @@ export function VoiceOrb({ phase, micLevel, t, onTap }: VoiceOrbProps) {
     if (!dragRef.current.active) return;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
-    if (Math.hypot(dx, dy) > 6) {
+    if (Math.hypot(dx, dy) > 8) {
       dragRef.current.moved = true;
     }
     if (dragRef.current.moved) {
@@ -89,6 +89,14 @@ export function VoiceOrb({ phase, micLevel, t, onTap }: VoiceOrbProps) {
     if (!wasMoved) {
       onTap();
     }
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    dragRef.current.active = false;
+    dragRef.current.moved = false;
   };
 
   const ringScale = phase === 'listening' ? 1 + micLevel * 0.28 : 1;
@@ -132,6 +140,13 @@ export function VoiceOrb({ phase, micLevel, t, onTap }: VoiceOrbProps) {
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onTap();
+            }
+          }}
           aria-label={`Voice studio orb: ${statusLabel}`}
           title={statusLabel}
           className={`relative w-16 h-16 rounded-full flex flex-col items-center justify-center shadow-2xl border transition-colors duration-200 cursor-grab active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
