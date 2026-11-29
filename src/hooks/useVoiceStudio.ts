@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { DialogueTurn, MentorApiResponse, StudioSceneState, VoicePhase } from '../types/studio';
 import { LanguageConfig } from '../lib/i18n/indianLanguages';
+import { runLocalCadParserTurn } from '../lib/localCadEngine';
 
 interface UseVoiceStudioOptions {
   currentScene: StudioSceneState;
@@ -484,28 +485,60 @@ export function useVoiceStudio({
           text: turn.text,
         }));
 
-        const res = await fetch('/api/studio/turn', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...payload,
-            history: recentHistory,
-            currentScene: currentSceneRef.current,
-            selectedElementId: selectedElementIdRef.current,
-            language: {
-              code: languageRef.current.code,
-              name: languageRef.current.name,
-              nativeName: languageRef.current.nativeName,
-            },
-          }),
-        });
+        let mentorRes: MentorApiResponse | null = null;
 
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data?.error || 'Studio mentor request failed.');
+        try {
+          const res = await fetch('/api/studio/turn', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...payload,
+              history: recentHistory,
+              currentScene: currentSceneRef.current,
+              selectedElementId: selectedElementIdRef.current,
+              language: {
+                code: languageRef.current.code,
+                name: languageRef.current.name,
+                nativeName: languageRef.current.nativeName,
+              },
+            }),
+          });
+
+          const contentType = res.headers.get('content-type') || '';
+          if (res.ok && contentType.includes('application/json')) {
+            mentorRes = (await res.json()) as MentorApiResponse;
+          } else if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+            // Static host (e.g. GitHub Pages) with no Node backend — execute directly in browser via Local CAD Engine
+            mentorRes = null;
+          } else {
+            const errData = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+            throw new Error(errData?.error || 'Studio mentor request failed.');
+          }
+        } catch (fetchErr) {
+          // If network/backend route is unavailable (static deployment), fall back cleanly to in-browser CAD parser
+          if (fetchErr instanceof TypeError) {
+            mentorRes = null;
+          } else {
+            throw fetchErr;
+          }
         }
 
-        const mentorRes = data as MentorApiResponse;
+        if (!mentorRes) {
+          const fallbackTranscript = payload.transcript?.trim() || '';
+          if (!fallbackTranscript) {
+            throw new Error(
+              'Static browser mode needs live speech captions or typed/dictated text. Please speak using Chrome/Edge or type a command.',
+            );
+          }
+          mentorRes = runLocalCadParserTurn({
+            transcript: fallbackTranscript,
+            currentScene: currentSceneRef.current,
+            languageName: languageRef.current.name,
+            languageNativeName: languageRef.current.nativeName,
+            selectedElementId: selectedElementIdRef.current,
+          });
+        }
+
         // Apply 3D scene delta immediately in parallel with voice playback
         onMentorTurn(mentorRes);
         void speakMentorReply(

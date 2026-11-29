@@ -7,8 +7,9 @@ import {defineConfig} from 'vite';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
-export default defineConfig(() => {
+export default defineConfig(({command}) => {
   return {
+    base: command === 'build' ? './' : '/',
     plugins: [
       react(),
       tailwindcss(),

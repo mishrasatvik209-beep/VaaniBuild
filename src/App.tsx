@@ -104,14 +104,23 @@ export default function App() {
   useEffect(() => {
     let active = true;
     fetch('/api/studio/capabilities')
-      .then((res) => (res.ok ? res.json() : null))
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return res.json();
+      })
       .then((data: { defaultEngine?: StudioEngineMode } | null) => {
-        if (active && data?.defaultEngine) {
+        if (!active) return;
+        if (data?.defaultEngine) {
           setEngineMode(data.defaultEngine);
+        } else {
+          setEngineMode('local');
         }
       })
       .catch(() => {
-        // Ignore transient network errors on initial capability check
+        if (active) {
+          setEngineMode('local');
+        }
       });
     return () => {
       active = false;
