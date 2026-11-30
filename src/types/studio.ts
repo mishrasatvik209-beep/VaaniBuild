@@ -99,6 +99,8 @@ export interface DialogueTurn {
   pipelineTrace?: VoicePipelineTrace;
   needsClarification?: boolean;
   clarificationOptions?: string[];
+  highlightedElementIds?: string[];
+  highlightQuery?: string;
 }
 
 export type StudioEngineMode = 'gemini' | 'ollama' | 'local';
@@ -132,6 +134,8 @@ export interface MentorApiResponse {
   needs_clarification?: boolean;
   clarification_options?: string[];
   pipeline_trace?: VoicePipelineTrace;
+  highlighted_element_ids?: string[];
+  highlight_query?: string;
 }
 
 export type DemoCategory =

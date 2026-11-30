@@ -8,6 +8,7 @@ import {
   Layers,
   RotateCcw,
   Ruler,
+  Search,
   Send,
   Sparkles,
   Sun,
@@ -36,6 +37,8 @@ interface MentorDrawerProps {
   language: LanguageConfig;
   engineMode?: StudioEngineMode;
   selectedElementId: string | null;
+  highlightedElementIds?: string[];
+  onFindElements?: (query: string, focusCamera?: boolean) => void;
   onSelectElementId: (id: string | null) => void;
   showDimensions: boolean;
   onToggleDimensions: () => void;
@@ -69,6 +72,8 @@ export function MentorDrawer({
   language,
   engineMode = 'gemini',
   selectedElementId,
+  highlightedElementIds = [],
+  onFindElements,
   onSelectElementId,
   showDimensions,
   onToggleDimensions,
@@ -93,10 +98,18 @@ export function MentorDrawer({
 }: MentorDrawerProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [commandInput, setCommandInput] = useState('');
+  const [findInput, setFindInput] = useState('');
   const { t } = language;
   const lensText = LENS_I18N[language.code] || LENS_I18N.en;
 
   const report = useMemo(() => analyzeEngineeringScene(currentScene), [currentScene]);
+  const highlightedSet = useMemo(() => new Set(highlightedElementIds), [highlightedElementIds]);
+  const filteredChecks = useMemo(() => {
+    if (!findInput.trim()) return report.structuralSummary.checks;
+    return report.structuralSummary.checks.filter((item) =>
+      highlightedSet.has(item.elementId),
+    );
+  }, [findInput, highlightedSet, report.structuralSummary.checks]);
   const selectedElement = useMemo(
     () => currentScene.elements.find((e) => e.id === selectedElementId) ?? null,
     [currentScene.elements, selectedElementId],
@@ -441,10 +454,10 @@ export function MentorDrawer({
 
           <div className="h-px bg-white/8" />
 
-          {/* Structural Grounding & Cantilever Audit */}
+          {/* Find Architectural Elements + Structural Bearing Audit */}
           <section className="space-y-2">
             <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-slate-200">Structural Bearing Audit</span>
+              <span className="font-semibold text-slate-200">Find & Structural Audit</span>
               <span
                 className={`font-mono-tabular ${
                   report.structuralSummary.warningCount > 0
@@ -458,37 +471,85 @@ export function MentorDrawer({
               </span>
             </div>
 
+            {onFindElements && (
+              <div className="relative flex items-center">
+                <Search className="w-3.5 h-3.5 text-cyan-300 absolute left-2.5 pointer-events-none" />
+                <input
+                  type="text"
+                  value={findInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFindInput(val);
+                    onFindElements(val, false);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && findInput.trim()) {
+                      e.preventDefault();
+                      onFindElements(findInput, true);
+                    }
+                  }}
+                  placeholder="Find by name or type (e.g. wall, column)..."
+                  aria-label="Find architectural elements by name or type"
+                  className="w-full h-8 pl-8 pr-7 rounded-lg bg-slate-900/90 border border-white/12 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/60"
+                />
+                {findInput && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFindInput('');
+                      onFindElements('', false);
+                    }}
+                    aria-label="Clear element search"
+                    className="absolute right-2 p-0.5 text-slate-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="space-y-1.5 max-h-40 overflow-y-auto vaani-scroll pr-1">
-              {report.structuralSummary.checks.map((item) => (
-                <button
-                  key={item.elementId}
-                  type="button"
-                  onClick={() => onSelectElementId(item.elementId)}
-                  className={`w-full text-left px-2.5 py-1.5 rounded-lg border transition-colors ${
-                    selectedElementId === item.elementId
-                      ? 'bg-amber-500/15 border-amber-400/45'
-                      : 'bg-white/4 border-white/8 hover:bg-white/8'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-medium text-slate-200 truncate">{item.label}</span>
-                    <span
-                      className={`text-[11px] capitalize shrink-0 ${
-                        item.status === 'warning'
-                          ? 'text-amber-300'
-                          : item.status === 'cantilever'
-                            ? 'text-sky-300'
-                            : 'text-emerald-300'
+              {filteredChecks.length === 0 ? (
+                <p className="text-[11px] text-slate-400 py-1">
+                  No elements matched "{findInput}". Try wall, column, roof, water, or truss.
+                </p>
+              ) : (
+                filteredChecks.map((item) => {
+                  const isHighlighted = highlightedSet.has(item.elementId);
+                  return (
+                    <button
+                      key={item.elementId}
+                      type="button"
+                      onClick={() => onSelectElementId(item.elementId)}
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg border transition-colors ${
+                        selectedElementId === item.elementId
+                          ? 'bg-amber-500/15 border-amber-400/45'
+                          : isHighlighted
+                            ? 'bg-cyan-500/15 border-cyan-400/45'
+                            : 'bg-white/4 border-white/8 hover:bg-white/8'
                       }`}
                     >
-                      {item.status}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-400 font-mono-tabular leading-snug mt-0.5">
-                    {item.detail}
-                  </p>
-                </button>
-              ))}
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-slate-200 truncate">{item.label}</span>
+                        <span
+                          className={`text-[11px] capitalize shrink-0 ${
+                            item.status === 'warning'
+                              ? 'text-amber-300'
+                              : item.status === 'cantilever'
+                                ? 'text-sky-300'
+                                : 'text-emerald-300'
+                          }`}
+                        >
+                          {item.status}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 font-mono-tabular leading-snug mt-0.5">
+                        {item.detail}
+                      </p>
+                    </button>
+                  );
+                })
+              )}
             </div>
           </section>
 

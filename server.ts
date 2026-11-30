@@ -19,6 +19,7 @@ import {
   runLocalLlmTurn,
 } from './src/lib/localLlmService.ts';
 import { runLocalCadParserTurn } from './src/lib/localCadEngine.ts';
+import { findMatchingElements } from './src/lib/findElements.ts';
 import { StudioSceneState, ViewportAction } from './src/types/studio.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -174,6 +175,17 @@ const STUDIO_RESPONSE_SCHEMA: Schema = {
       type: Type.ARRAY,
       items: { type: Type.STRING },
       description: '2 or 3 short, fresh contextual next prompts.',
+    },
+    highlighted_element_ids: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        'IDs of all architectural elements in the 3D scene matching any element name, label, or type mentioned by the student (especially for Find/Locate/Highlight requests). Return [] to clear or when none mentioned.',
+    },
+    highlight_query: {
+      type: Type.STRING,
+      description:
+        'Short label describing what was highlighted or found (e.g., "North Wall", "columns", "steel trusses").',
     },
     sceneOps: {
       type: Type.ARRAY,
@@ -335,6 +347,7 @@ CRITICAL RULE — 3-STAGE VOICE PIPELINE (UNDERSTAND -> INTERPRET -> EXECUTE OR 
 3. STAGE 3 (EXECUTE OR ASK TO CLARIFY):
    - IF CONFIDENT (confidence >= 0.72 and unambiguous): set mode = "design_update", needs_clarification = false, pipeline_trace.stage_status = "executed". When editing an existing design, prefer targeted "sceneOps" ("add", "update", "delete", or "set_atmosphere") referencing exact existing element "id"s (and set sceneElements = []) so unrelated parts remain 100% untouched. Only emit "sceneElements" when creating a brand-new design from scratch.
    - IF UNSURE OR AMBIGUOUS (confidence < 0.72): NEVER GUESS OR MUTATE THE 3D MODEL! Set mode = "conversation", needs_clarification = true, pipeline_trace.stage_status = "clarifying", sceneElements = [], sceneOps = [], ask ONE focused clarifying question in "spoken_reply", and provide 2–3 concrete answers in "clarification_options" (and "follow_up_prompts").
+   - FIND / LOCATE / MENTION HIGHLIGHTING: Whenever the student asks to find/locate/highlight elements—or mentions element names or types (e.g. "find columns", "where is the north wall", "check the roof")—populate "highlighted_element_ids" with all matching element IDs and set "highlight_query". For pure Find/Locate requests, keep mode = "conversation", sceneElements = [], sceneOps = [].
    - PURE QUESTIONS / VIEWPORT CHECKS: Set mode = "conversation", needs_clarification = false, pipeline_trace.stage_status = "conversation", sceneElements = [], sceneOps = [].
 
 MOOD VS. SCIENTIFIC PRECISION:
@@ -640,6 +653,31 @@ async function createApp() {
         ? (rawViewportAction as ViewportAction)
         : 'none';
 
+      const resolvedTranscript =
+        typeof parsed.student_transcript === 'string' && parsed.student_transcript.trim()
+          ? parsed.student_transcript.trim()
+          : cleanTranscript || '(Voice message)';
+
+      const validElIds = new Set(sanitizedElements.map((el) => el.id));
+      const geminiHighlightedIds = Array.isArray(parsed.highlighted_element_ids)
+        ? parsed.highlighted_element_ids
+            .filter((id): id is string => typeof id === 'string' && validElIds.has(id))
+            .slice(0, 24)
+        : [];
+      const fallbackFind = findMatchingElements(resolvedTranscript, sanitizedElements);
+      const highlightedElementIds = fallbackFind.isClearFind
+        ? []
+        : geminiHighlightedIds.length > 0
+          ? geminiHighlightedIds
+          : fallbackFind.matchedIds;
+      const highlightQuery = fallbackFind.isClearFind
+        ? ''
+        : typeof parsed.highlight_query === 'string' && parsed.highlight_query.trim()
+          ? parsed.highlight_query.trim().slice(0, 64)
+          : fallbackFind.matchedIds.length > 0
+            ? fallbackFind.matchLabel
+            : undefined;
+
       return res.json({
         mode,
         engineMode: 'gemini',
@@ -649,10 +687,7 @@ async function createApp() {
             ? parsed.spoken_language_style.trim()
             : langName,
         viewport_action: viewportAction,
-        student_transcript:
-          typeof parsed.student_transcript === 'string' && parsed.student_transcript.trim()
-            ? parsed.student_transcript.trim()
-            : cleanTranscript || '(Voice message)',
+        student_transcript: resolvedTranscript,
         spoken_reply:
           typeof parsed.spoken_reply === 'string' && parsed.spoken_reply.trim()
             ? parsed.spoken_reply.trim()
@@ -684,6 +719,8 @@ async function createApp() {
         sceneOps: sanitizedOps,
         needs_clarification: needsClarification,
         clarification_options: clarificationOptions,
+        highlighted_element_ids: highlightedElementIds,
+        highlight_query: highlightQuery,
         pipeline_trace: {
           understood_intent:
             typeof rawTrace?.understood_intent === 'string' && rawTrace.understood_intent.trim()

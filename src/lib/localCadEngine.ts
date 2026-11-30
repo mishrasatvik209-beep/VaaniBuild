@@ -11,6 +11,7 @@ import {
   VoicePipelineTrace,
 } from '../types/studio';
 import { applySceneOps, clamp, sanitizeAtmosphere } from './sceneDelta';
+import { findMatchingElements } from './findElements';
 
 export interface LocalCadTurnInput {
   transcript: string;
@@ -875,10 +876,105 @@ export function runLocalCadParserTurn(input: LocalCadTurnInput): MentorApiRespon
     });
   }
 
+  const findMatch = findMatchingElements(rawText, scene.elements);
+
+  if (findMatch.isClearFind) {
+    return {
+      mode: 'conversation',
+      engineMode: 'local',
+      design_lens: nextLens,
+      spoken_language_style: style,
+      viewport_action: viewportAction,
+      student_transcript: rawText,
+      spoken_reply: isHinglish
+        ? 'Saare 3D highlights clear kar diye hain. Next kis element ko inspect ya edit karein?'
+        : 'Cleared all 3D highlights. Which element would you like to inspect or edit next?',
+      why_that_happened: 'Cleared active highlight overlays while keeping the 3D design intact.',
+      emotion_detected: 'clear',
+      atmosphere_adaptation: scene.atmosphere.moodLabel,
+      scene_title: scene.title,
+      scene_summary: scene.summary,
+      atmosphere: scene.atmosphere,
+      follow_up_prompts: isHinglish
+        ? ['Columns find karo', 'North wall dikhao', 'Dimensions dikhao']
+        : ['Find all columns', 'Locate north wall', 'Show 3D dimensions'],
+      sceneElements: scene.elements,
+      sceneOps: [],
+      needs_clarification: false,
+      highlighted_element_ids: [],
+      highlight_query: '',
+      pipeline_trace: {
+        understood_intent: `Clear 3D element highlights ("${rawText}")`,
+        interpreted_plan: 'Reset active highlight overlays without modifying geometry',
+        confidence: 0.96,
+        stage_status: 'conversation',
+      },
+    };
+  }
+
   const hasEditVerb =
     /\b(create|design|build|make|add|put|place|insert|remove|delete|erase|move|shift|slide|push|pull|resize|scale|widen|wider|taller|higher|shorter|bigger|smaller|longer|rotate|turn|change|paint|color|colour|turn into|convert|switch|set|banao|lagao|hatao|badlo|rakho|kardo|karo)\b/i.test(
       text,
     ) || Boolean(ATMOSPHERE_MOODS.find((m) => m.pattern.test(text)));
+
+  if (findMatch.isExplicitFind && !hasEditVerb) {
+    const count = findMatch.matchedElements.length;
+    const previewNames = findMatch.matchedElements
+      .slice(0, 3)
+      .map((el) => el.label)
+      .join(', ');
+    const spokenReply =
+      count > 0
+        ? isHinglish
+          ? `${count} matching element${count > 1 ? 's' : ''} (${previewNames}) 3D scene mein cyan glow se highlight kar diye hain. Inmein se kisi ko edit karna hai?`
+          : `Highlighted ${count} matching element${count > 1 ? 's' : ''} (${previewNames}) in the 3D scene and framed the view. Would you like to modify ${count === 1 ? 'it' : 'any of them'}?`
+        : isHinglish
+          ? `"${findMatch.matchLabel}" naam ya type ka koi element abhi scene mein nahi mila. Kya aap koi aur part find karna chahenge, jaise wall, column, ya roof?`
+          : `I couldn't find any "${findMatch.matchLabel}" in the current 3D scene. Try finding walls, columns, trusses, stairs, or roof elements—which should I highlight?`;
+
+    const availableTypes = Array.from(
+      new Set(scene.elements.map((e) => e.type.replace(/_/g, ' '))),
+    ).slice(0, 3);
+
+    return {
+      mode: 'conversation',
+      engineMode: 'local',
+      design_lens: nextLens,
+      spoken_language_style: style,
+      viewport_action: viewportAction,
+      student_transcript: rawText,
+      spoken_reply: spokenReply,
+      why_that_happened:
+        count > 0
+          ? `Found ${count} matching architectural element${count > 1 ? 's' : ''}: ${findMatch.matchedElements.map((e) => `${e.label} [${e.scale[0].toFixed(1)}×${e.scale[1].toFixed(1)}×${e.scale[2].toFixed(1)}m]`).join('; ')}.`
+          : `Available element types in "${scene.title}": ${availableTypes.join(', ')}.`,
+      emotion_detected: 'helpful',
+      atmosphere_adaptation: scene.atmosphere.moodLabel,
+      scene_title: scene.title,
+      scene_summary: scene.summary,
+      atmosphere: scene.atmosphere,
+      follow_up_prompts:
+        count === 1
+          ? ['Make it taller', 'Change its material', 'Clear highlight']
+          : count > 1
+            ? ['Clear highlight', 'Show 3D dimensions', 'Open engineering audit']
+            : availableTypes.map((tp) => `Find ${tp}`),
+      sceneElements: scene.elements,
+      sceneOps: [],
+      needs_clarification: false,
+      highlighted_element_ids: findMatch.matchedIds,
+      highlight_query: findMatch.matchLabel,
+      pipeline_trace: {
+        understood_intent: `Find architectural elements matching "${findMatch.matchLabel}"`,
+        interpreted_plan:
+          count > 0
+            ? `Highlight ${count} matched element(s) [${findMatch.matchedIds.join(', ')}] and focus 3D camera`
+            : 'Report no matching elements without altering 3D geometry',
+        confidence: 0.95,
+        stage_status: 'conversation',
+      },
+    };
+  }
 
   const isQuestionOnly =
     (/\b(why|how|what|explain|tell me|kyu|kyun|kaise|kya|batao|samjhao|hello|hi|namaste)\b/i.test(
@@ -937,6 +1033,8 @@ export function runLocalCadParserTurn(input: LocalCadTurnInput): MentorApiRespon
       sceneElements: scene.elements,
       sceneOps: [],
       needs_clarification: false,
+      highlighted_element_ids: findMatch.matchedIds,
+      highlight_query: findMatch.matchedIds.length > 0 ? findMatch.matchLabel : undefined,
       pipeline_trace: {
         understood_intent: `Student asked a question or requested viewport inspection: "${rawText}"`,
         interpreted_plan: 'Answer conceptually without mutating the 3D scene',
@@ -1533,6 +1631,12 @@ export function runLocalCadParserTurn(input: LocalCadTurnInput): MentorApiRespon
     sceneElements: applied.elements,
     sceneOps: ops,
     needs_clarification: false,
+    highlighted_element_ids: updatedTarget ? [updatedTarget.id] : findMatch.matchedIds,
+    highlight_query: updatedTarget
+      ? updatedTarget.label
+      : findMatch.matchedIds.length > 0
+        ? findMatch.matchLabel
+        : undefined,
     pipeline_trace: {
       understood_intent: updatedTarget
         ? `Modify "${updatedTarget.label}" (${updatedTarget.id})`

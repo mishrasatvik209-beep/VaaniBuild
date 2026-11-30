@@ -14,6 +14,7 @@ import {
   VALID_VIEWPORT_ACTIONS,
 } from './sceneDelta';
 import { runLocalCadParserTurn } from './localCadEngine';
+import { findMatchingElements } from './findElements';
 
 export interface OllamaProbeStatus {
   reachable: boolean;
@@ -146,6 +147,8 @@ Reply ONLY with valid JSON matching this exact structure:
   "scene_title": "Short 3-6 word title",
   "scene_summary": "One concise sentence describing the scene",
   "follow_up_prompts": ["Short suggestion 1", "Short suggestion 2"],
+  "highlighted_element_ids": ["existing-id-1"],
+  "highlight_query": "columns",
   "sceneOps": [
     { "op": "add", "element": { "id": "unique-id", "label": "Label", "type": "truss|ibeam|cable_stay|foundation_footing|box|cylinder|cone|sphere|arch|plane|stairs|roof_pitched|tree|water|wall_with_window|column", "position": [0, 2, 0], "rotation": [0, 0, 0], "scale": [4, 1, 0.4], "color": "#64748B", "materialClass": "steel|concrete|timber|bamboo|brick|glass|stone|water|soil|aluminum", "engineeringSpec": "Spec" } },
     { "op": "update", "targetId": "existing-id", "patch": { "position": [0, 2, -2], "scale": [4, 2, 0.3], "color": "#C96F4B" } },
@@ -159,7 +162,8 @@ CRITICAL RULES:
 1. Use targeted incremental "sceneOps" ("add", "update", "delete", "set_atmosphere") referencing existing element IDs whenever editing the current model—never rewrite unrelated elements!
 2. Only use "replace_all" when designing a brand-new building or bridge from scratch.
 3. WHENEVER UNSURE (ambiguous wall/column, missing direction or dimension, vague "make it bigger" without target, or confidence < 0.72): DO NOT GUESS OR MUTATE! Set "mode": "conversation", "needs_clarification": true, "pipeline_trace.stage_status": "clarifying", "sceneOps": [], ask ONE concise clarifying question in "spoken_reply", and provide 2-3 concrete answers in "clarification_options".
-4. Right-handed Y-up meters; ground plane is y = 0; position is bounding-box center (except "tree" where position[1] is trunk base Y).`;
+4. FIND & HIGHLIGHT: Whenever the user asks to find, locate, or highlight elements—or mentions element names/types—populate "highlighted_element_ids" with all matching element IDs and set "highlight_query". For pure Find requests, set "mode": "conversation" and "sceneOps": [].
+5. Right-handed Y-up meters; ground plane is y = 0; position is bounding-box center (except "tree" where position[1] is trunk base Y).`;
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
@@ -317,6 +321,28 @@ async function queryOllamaMentor(
           .slice(0, 3)
       : [];
 
+    const validIds = new Set(nextElements.map((e) => e.id));
+    const llmHighlightedIds = Array.isArray(parsed.highlighted_element_ids)
+      ? parsed.highlighted_element_ids
+          .filter((id): id is string => typeof id === 'string' && validIds.has(id))
+          .slice(0, 24)
+      : [];
+    const fallbackFind = findMatchingElements(input.transcript, nextElements);
+    const highlightedIds =
+      fallbackFind.isClearFind
+        ? []
+        : llmHighlightedIds.length > 0
+          ? llmHighlightedIds
+          : fallbackFind.matchedIds;
+    const highlightQuery =
+      fallbackFind.isClearFind
+        ? ''
+        : typeof parsed.highlight_query === 'string' && parsed.highlight_query.trim()
+          ? parsed.highlight_query.trim().slice(0, 64)
+          : fallbackFind.matchedIds.length > 0
+            ? fallbackFind.matchLabel
+            : undefined;
+
     return {
       mode,
       engineMode: 'ollama',
@@ -358,6 +384,8 @@ async function queryOllamaMentor(
       sceneOps: sanitizedOps,
       needs_clarification: needsClarification,
       clarification_options: clarificationOptions,
+      highlighted_element_ids: highlightedIds,
+      highlight_query: highlightQuery,
       pipeline_trace: {
         understood_intent:
           typeof rawTrace?.understood_intent === 'string' && rawTrace.understood_intent.trim()

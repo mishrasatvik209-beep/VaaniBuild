@@ -7,6 +7,7 @@ import {
   MessageSquareText,
   Mic,
   RotateCcw,
+  Search,
   Share2,
   Undo2,
   Volume2,
@@ -41,6 +42,10 @@ interface StudioHudProps {
   followUpPrompts: string[];
   onSelectFollowUp: (prompt: string) => void;
   tappedElementLabel: string | null;
+  highlightedCount?: number;
+  highlightLabel?: string | null;
+  onFocusHighlighted?: () => void;
+  onClearHighlight?: () => void;
   language: LanguageConfig;
   onSelectLanguage: (code: LanguageCode) => void;
   isWisprFocused: boolean;
@@ -69,6 +74,10 @@ export function StudioHud({
   followUpPrompts,
   onSelectFollowUp,
   tappedElementLabel,
+  highlightedCount = 0,
+  highlightLabel = null,
+  onFocusHighlighted,
+  onClearHighlight,
   language,
   onSelectLanguage,
   isWisprFocused,
@@ -282,6 +291,35 @@ export function StudioHud({
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          </div>
+        )}
+
+        {highlightedCount > 0 && (
+          <div className="pointer-events-auto flex items-center gap-2 px-3 py-1.5 rounded-full bg-cyan-950/90 border border-cyan-400/45 text-xs text-cyan-100 shadow-lg whitespace-nowrap">
+            <Search className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+            <span>
+              Highlighted {highlightedCount}
+              {highlightLabel ? `: ${highlightLabel}` : ''}
+            </span>
+            {onFocusHighlighted && (
+              <button
+                type="button"
+                onClick={onFocusHighlighted}
+                className="px-2 py-0.5 rounded-full bg-cyan-400/20 hover:bg-cyan-400/35 text-[11px] font-medium text-cyan-100 transition-colors"
+              >
+                Focus
+              </button>
+            )}
+            {onClearHighlight && (
+              <button
+                type="button"
+                onClick={onClearHighlight}
+                aria-label="Clear Find highlight"
+                className="p-0.5 rounded-full hover:bg-white/10 text-cyan-200"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         )}
 

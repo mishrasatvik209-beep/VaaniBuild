@@ -17,11 +17,13 @@ export interface ViewportCadApi {
   exportGLB: (title: string) => Promise<void>;
   exportOBJ: (title: string) => void;
   resetCamera: () => void;
+  focusElements: (elementIds: string[]) => void;
 }
 
 interface ThreeViewportProps {
   sceneState: StudioSceneState;
   selectedElementId?: string | null;
+  highlightedElementIds?: string[];
   showWireframe?: boolean;
   showDimensions?: boolean;
   onCanvasTap?: (elementLabel?: string, elementId?: string) => void;
@@ -67,6 +69,7 @@ function detectSoftwareGl(): boolean {
 export function ThreeViewport({
   sceneState,
   selectedElementId,
+  highlightedElementIds = [],
   showWireframe = false,
   showDimensions = false,
   onCanvasTap,
@@ -81,6 +84,12 @@ export function ThreeViewport({
 
   const showWireframeRef = useRef(showWireframe);
   showWireframeRef.current = showWireframe;
+
+  const highlightedSetRef = useRef<Set<string>>(new Set());
+  highlightedSetRef.current = new Set(highlightedElementIds);
+
+  const sceneElementsRef = useRef<SceneElement[]>(sceneState.elements);
+  sceneElementsRef.current = sceneState.elements;
 
   const [webglError, setWebglError] = useState(false);
 
@@ -99,6 +108,11 @@ export function ThreeViewport({
     rimLight: THREE.DirectionalLight;
     targetAtmosphere: ParsedAtmosphere;
     isSoftwareGl: boolean;
+    cameraFocusGoal: {
+      active: boolean;
+      targetLookAt: THREE.Vector3;
+      targetCamPos: THREE.Vector3;
+    };
     requestRender: () => void;
   } | null>(null);
 
@@ -376,6 +390,50 @@ export function ThreeViewport({
             } else {
               item.obj.rotation.copy(item.targetRot);
             }
+
+            // 3. Live Find highlight emissive pulse on matched architectural elements
+            const isHighlighted = highlightedSetRef.current.has(item.id);
+            const pulse = isHighlighted ? 0.34 + 0.18 * Math.sin(now * 0.0055) : 0;
+            item.obj.traverse((child) => {
+              const mesh = child as THREE.Mesh;
+              if (!mesh.isMesh) return;
+              const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+              for (const mat of mats) {
+                const std = mat as THREE.MeshStandardMaterial;
+                if (!std || !('emissive' in std)) continue;
+                if (isHighlighted) {
+                  if (std.userData.__vaaniOrigEmissive === undefined) {
+                    std.userData.__vaaniOrigEmissive = std.emissive.getHex();
+                    std.userData.__vaaniOrigEmissiveIntensity = std.emissiveIntensity ?? 1;
+                  }
+                  std.emissive.setHex(0x06b6d4);
+                  std.emissiveIntensity = pulse;
+                } else if (std.userData.__vaaniOrigEmissive !== undefined) {
+                  std.emissive.setHex(std.userData.__vaaniOrigEmissive as number);
+                  std.emissiveIntensity = (std.userData.__vaaniOrigEmissiveIntensity as number) ?? 1;
+                  delete std.userData.__vaaniOrigEmissive;
+                  delete std.userData.__vaaniOrigEmissiveIntensity;
+                }
+              }
+            });
+            if (isHighlighted) {
+              needsAnotherFrame = true;
+            }
+          }
+
+          // Smooth camera framing when Find locates elements
+          if (engine.cameraFocusGoal.active) {
+            const lookDist = controls.target.distanceToSquared(engine.cameraFocusGoal.targetLookAt);
+            const camDist = camera.position.distanceToSquared(engine.cameraFocusGoal.targetCamPos);
+            if (lookDist > 0.004 || camDist > 0.01) {
+              controls.target.lerp(engine.cameraFocusGoal.targetLookAt, 1 - Math.exp(-6.5 * delta));
+              camera.position.lerp(engine.cameraFocusGoal.targetCamPos, 1 - Math.exp(-6.5 * delta));
+              needsAnotherFrame = true;
+            } else {
+              controls.target.copy(engine.cameraFocusGoal.targetLookAt);
+              camera.position.copy(engine.cameraFocusGoal.targetCamPos);
+              engine.cameraFocusGoal.active = false;
+            }
           }
         }
 
@@ -401,6 +459,12 @@ export function ThreeViewport({
       });
     };
 
+    const cameraFocusGoal = {
+      active: false,
+      targetLookAt: new THREE.Vector3(0, 1.8, 0),
+      targetCamPos: new THREE.Vector3(16.5, 11.5, 17.5),
+    };
+
     engineRef.current = {
       scene,
       camera,
@@ -416,6 +480,7 @@ export function ThreeViewport({
       rimLight,
       targetAtmosphere: initAtm,
       isSoftwareGl,
+      cameraFocusGoal,
       requestRender,
     };
 
@@ -423,14 +488,55 @@ export function ThreeViewport({
       exportGLB: (title: string) => exportGroupAsGLB(elementsGroup, title),
       exportOBJ: (title: string) => exportGroupAsOBJ(elementsGroup, title),
       resetCamera: () => {
+        cameraFocusGoal.active = false;
         camera.position.set(16.5, 11.5, 17.5);
         controls.target.set(0, 1.8, 0);
         controls.update();
         requestRender();
       },
+      focusElements: (elementIds: string[]) => {
+        if (!elementIds || elementIds.length === 0) return;
+        const matched = sceneElementsRef.current.filter((e) => elementIds.includes(e.id));
+        if (matched.length === 0) return;
+
+        const focusBox = new THREE.Box3();
+        for (const el of matched) {
+          const [px, py, pz] = el.position;
+          const [sx, sy, sz] = el.scale;
+          const minY = el.type === 'tree' ? py : py - sy / 2;
+          const maxY = el.type === 'tree' ? py + sy * 3 : py + sy / 2;
+          focusBox.expandByPoint(new THREE.Vector3(px - sx / 2, minY, pz - sz / 2));
+          focusBox.expandByPoint(new THREE.Vector3(px + sx / 2, maxY, pz + sz / 2));
+        }
+        if (focusBox.isEmpty()) return;
+
+        const center = new THREE.Vector3();
+        const size = new THREE.Vector3();
+        focusBox.getCenter(center);
+        focusBox.getSize(size);
+
+        const radius = Math.max(3.5, size.length() * 0.55);
+        const dir = camera.position.clone().sub(controls.target);
+        if (dir.lengthSq() < 0.01) {
+          dir.set(1, 0.7, 1);
+        }
+        dir.normalize();
+        const dist = THREE.MathUtils.clamp(radius * 2.25, 8.5, 36);
+        const nextCam = center.clone().addScaledVector(dir, dist);
+        nextCam.y = Math.max(4.5, nextCam.y);
+
+        cameraFocusGoal.targetLookAt.copy(center);
+        cameraFocusGoal.targetCamPos.copy(nextCam);
+        cameraFocusGoal.active = true;
+        requestRender();
+      },
     });
 
+    const handleControlsStart = () => {
+      cameraFocusGoal.active = false;
+    };
     const handleControlsChange = () => requestRender();
+    controls.addEventListener('start', handleControlsStart);
     controls.addEventListener('change', handleControlsChange);
 
     const raycaster = new THREE.Raycaster();
@@ -489,6 +595,7 @@ export function ThreeViewport({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', handleResize);
+      controls.removeEventListener('start', handleControlsStart);
       controls.removeEventListener('change', handleControlsChange);
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointerup', onPointerUp);
@@ -614,6 +721,23 @@ export function ThreeViewport({
       }
     }
 
+    if (highlightedElementIds.length > 0) {
+      const highlightSet = new Set(highlightedElementIds);
+      for (const el of sceneState.elements) {
+        if (!highlightSet.has(el.id)) continue;
+        const [px, py, pz] = el.position;
+        const [sx, sy, sz] = el.scale;
+        const minY = el.type === 'tree' ? py : py - sy / 2;
+        const maxY = el.type === 'tree' ? py + sy * 3 : py + sy / 2;
+        const findBox = new THREE.Box3(
+          new THREE.Vector3(px - sx / 2 - 0.08, minY - 0.08, pz - sz / 2 - 0.08),
+          new THREE.Vector3(px + sx / 2 + 0.08, maxY + 0.08, pz + sz / 2 + 0.08),
+        );
+        const findHelper = new THREE.Box3Helper(findBox, new THREE.Color('#22d3ee'));
+        engine.cadOverlayGroup.add(findHelper);
+      }
+    }
+
     if (selectedElementId) {
       const el = sceneState.elements.find((item) => item.id === selectedElementId);
       if (el) {
@@ -631,7 +755,7 @@ export function ThreeViewport({
     }
 
     engine.requestRender();
-  }, [selectedElementId, showDimensions, sceneState]);
+  }, [selectedElementId, highlightedElementIds, showDimensions, sceneState]);
 
   if (webglError) {
     return (

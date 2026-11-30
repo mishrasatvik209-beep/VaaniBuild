@@ -14,6 +14,7 @@ import {
 import { LENS_I18N } from './lib/i18n/conversationalLens';
 import { applySceneOps } from './lib/sceneDelta';
 import { ARCHITECTURE_DEMOS } from './lib/demoPlaylist';
+import { findMatchingElements } from './lib/findElements';
 import {
   ArchitectureDemo,
   DialogueTurn,
@@ -74,6 +75,8 @@ export default function App() {
   const [isDrawerOpen, setIsDrawerOpen] = useState(true);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('mentor');
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
+  const [highlightedElementIds, setHighlightedElementIds] = useState<string[]>([]);
+  const [highlightLabel, setHighlightLabel] = useState<string | null>(null);
   const [showDimensions, setShowDimensions] = useState(false);
   const [showWireframe, setShowWireframe] = useState(false);
   const cadApiRef = useRef<ViewportCadApi | null>(null);
@@ -221,6 +224,34 @@ export default function App() {
       }));
     }
 
+    const targetElements = nextSceneSnapshot?.elements ?? sceneStateRef.current.elements;
+    const transcriptFind = findMatchingElements(res.student_transcript, targetElements);
+    if (transcriptFind.isClearFind || res.highlight_query === '') {
+      setHighlightedElementIds([]);
+      setHighlightLabel(null);
+    } else {
+      const resolvedIds =
+        res.highlighted_element_ids && res.highlighted_element_ids.length > 0
+          ? res.highlighted_element_ids
+          : transcriptFind.matchedIds;
+
+      if (resolvedIds.length > 0) {
+        const label =
+          res.highlight_query?.trim() ||
+          transcriptFind.matchLabel ||
+          `${resolvedIds.length} element${resolvedIds.length > 1 ? 's' : ''}`;
+        setHighlightedElementIds(resolvedIds);
+        setHighlightLabel(label);
+
+        if (transcriptFind.isExplicitFind || (res.mode === 'conversation' && res.highlight_query)) {
+          cadApiRef.current?.focusElements(resolvedIds);
+          if (resolvedIds.length === 1) {
+            setSelectedElementId(resolvedIds[0]);
+          }
+        }
+      }
+    }
+
     const now = Date.now();
     const studentTurn: DialogueTurn = {
       id: `student-${now}`,
@@ -242,6 +273,11 @@ export default function App() {
       pipelineTrace: res.pipeline_trace,
       needsClarification: res.needs_clarification,
       clarificationOptions: res.clarification_options,
+      highlightedElementIds:
+        res.highlighted_element_ids && res.highlighted_element_ids.length > 0
+          ? res.highlighted_element_ids
+          : transcriptFind.matchedIds,
+      highlightQuery: res.highlight_query || transcriptFind.matchLabel,
     };
 
     setDialogue((prev) => [...prev, studentTurn, mentorTurn]);
@@ -273,6 +309,45 @@ export default function App() {
     onMentorTurn: handleMentorTurn,
     onError: (msg) => setErrorBanner(msg),
   });
+
+  // Real-time Find highlight while speaking: as user mentions an element name or type, highlight it live in 3D
+  useEffect(() => {
+    if (phase !== 'listening' || !liveCaption.trim()) return;
+    const liveMatch = findMatchingElements(liveCaption, sceneStateRef.current.elements);
+    if (liveMatch.isClearFind) {
+      setHighlightedElementIds([]);
+      setHighlightLabel(null);
+    } else if (liveMatch.matchedIds.length > 0) {
+      setHighlightedElementIds(liveMatch.matchedIds);
+      setHighlightLabel(liveMatch.matchLabel);
+    }
+  }, [liveCaption, phase]);
+
+  const handleFindByQuery = useCallback(
+    (query: string, focusCamera = false) => {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        setHighlightedElementIds([]);
+        setHighlightLabel(null);
+        return;
+      }
+      const match = findMatchingElements(trimmed, sceneStateRef.current.elements);
+      if (match.isClearFind || match.matchedIds.length === 0) {
+        setHighlightedElementIds([]);
+        setHighlightLabel(null);
+        return;
+      }
+      setHighlightedElementIds(match.matchedIds);
+      setHighlightLabel(match.matchLabel);
+      if (focusCamera) {
+        cadApiRef.current?.focusElements(match.matchedIds);
+        if (match.matchedIds.length === 1) {
+          setSelectedElementId(match.matchedIds[0]);
+        }
+      }
+    },
+    [],
+  );
 
   const handleCanvasTap = useCallback(
     (label?: string, elementId?: string) => {
@@ -572,6 +647,8 @@ export default function App() {
     setLiveUndoVisible(false);
     setUndoStack([]);
     setSelectedElementId(null);
+    setHighlightedElementIds([]);
+    setHighlightLabel(null);
     setSceneState(DEFAULT_SCENE);
     sceneStateRef.current = DEFAULT_SCENE;
     setDialogue([buildWelcomeTurn(languageCode)]);
@@ -639,6 +716,7 @@ export default function App() {
       <ThreeViewport
         sceneState={sceneState}
         selectedElementId={selectedElementId}
+        highlightedElementIds={highlightedElementIds}
         showWireframe={showWireframe}
         showDimensions={showDimensions}
         onCanvasTap={handleCanvasTap}
@@ -669,6 +747,13 @@ export default function App() {
         followUpPrompts={followUpPrompts}
         onSelectFollowUp={triggerPrompt}
         tappedElementLabel={tappedElementLabel}
+        highlightedCount={highlightedElementIds.length}
+        highlightLabel={highlightLabel}
+        onFocusHighlighted={() => cadApiRef.current?.focusElements(highlightedElementIds)}
+        onClearHighlight={() => {
+          setHighlightedElementIds([]);
+          setHighlightLabel(null);
+        }}
         language={language}
         onSelectLanguage={handleSelectLanguage}
         isWisprFocused={isWisprFocused}
@@ -690,7 +775,17 @@ export default function App() {
         language={language}
         engineMode={engineMode}
         selectedElementId={selectedElementId}
-        onSelectElementId={setSelectedElementId}
+        highlightedElementIds={highlightedElementIds}
+        onFindElements={handleFindByQuery}
+        onSelectElementId={(id) => {
+          setSelectedElementId(id);
+          if (id) {
+            setHighlightedElementIds([id]);
+            const foundEl = sceneStateRef.current.elements.find((e) => e.id === id);
+            setHighlightLabel(foundEl?.label ?? id);
+            cadApiRef.current?.focusElements([id]);
+          }
+        }}
         showDimensions={showDimensions}
         onToggleDimensions={() => setShowDimensions((v) => !v)}
         showWireframe={showWireframe}
